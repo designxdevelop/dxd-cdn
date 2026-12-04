@@ -26,8 +26,11 @@ jobs:
 
       - run: npm ci
 
-      - name: Typecheck client
+      - name: Typecheck Worker and client
         run: npm run typecheck
+
+      - name: Build client package
+        run: npm run build:client
 
       - name: Test client and Worker
         run: npm test
