@@ -94,6 +94,9 @@ describe('who gets into /admin', () => {
 		expect(html).toContain(`<script nonce="${nonce}">`);
 		expect(html).not.toContain('{{NONCE}}');
 		expect(html).not.toContain(env.UPLOAD_PASSWORD);
+		// The worst-case data toggle is for local development only.
+		expect(html).not.toContain('dev-data');
+		expect(html).not.toContain('DEV_FIXTURES');
 	});
 
 	test('no assertion is refused, and the operator password does not help', async () => {

@@ -1,0 +1,229 @@
+<!--
+	Development only. src/handlers/admin.js injects this into the admin page when
+	ENVIRONMENT=development, never in production. `?data=demo|worst|empty|one|huge`
+	answers every /admin/api/* call from a fixture instead of the bucket, so the
+	panel can be checked against realistic worst-case data. Without `?data` the
+	panel talks to the real (local) bucket as usual.
+-->
+<style nonce="{{NONCE}}">
+	#dev-data {
+		position: fixed;
+		bottom: 12px;
+		left: 50%;
+		transform: translateX(-50%);
+		width: max-content;
+		max-width: calc(100vw - 16px);
+		overflow-x: auto;
+		z-index: 100;
+		display: flex;
+		gap: 2px;
+		padding: 3px;
+		background: #e5e5e5;
+		border-radius: 8px;
+		font: 12px system-ui, sans-serif;
+		box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+	}
+	#dev-data a {
+		padding: 4px 10px;
+		border-radius: 6px;
+		color: #333;
+		text-decoration: none;
+		white-space: nowrap;
+	}
+	/* Keep the panel's own bottom bar clear of this one. */
+	#bulk {
+		bottom: 56px !important;
+	}
+	#dev-data a[aria-current='true'] {
+		background: #fff;
+		font-weight: 600;
+	}
+</style>
+<script nonce="{{NONCE}}">
+	(() => {
+		'use strict';
+		const STATES = { off: 'Live', demo: 'Demo data', worst: 'Worst case', empty: 'Empty', one: 'One', huge: '1,500 rows' };
+		const params = new URLSearchParams(location.search);
+		const mode = params.get('data') || 'off';
+
+		document.addEventListener('DOMContentLoaded', () => {
+			const bar = document.createElement('nav');
+			bar.id = 'dev-data';
+			bar.setAttribute('aria-label', 'Development data');
+			for (const [value, label] of Object.entries(STATES)) {
+				const link = document.createElement('a');
+				const next = new URLSearchParams(location.search);
+				if (value === 'off') next.delete('data');
+				else next.set('data', value);
+				link.href = '?' + next + location.hash;
+				link.textContent = label;
+				link.setAttribute('aria-current', String(value === mode));
+				bar.append(link);
+			}
+			document.body.append(bar);
+		});
+		if (mode === 'off' || !STATES[mode]) return;
+
+		const now = Date.now();
+		const ago = (ms) => new Date(now - ms).toISOString();
+		const H = 3600000;
+		const D = 24 * H;
+		const LIVE = 'public, max-age=0, must-revalidate';
+		const FOREVER = 'public, max-age=31536000, immutable';
+		const file = (key, size, age, type, cache = LIVE) => ({ key, size, uploaded: ago(age), type, cache });
+
+		const demo = {
+			email: 'jane@acme.com',
+			files: [
+				file('acme/site/prod/app.js', 48213, 2 * D, 'application/javascript'),
+				file('acme/site/prod/styles.css', 12044, 2 * D, 'text/css'),
+				file('acme/site/prod/logo.svg', 3021, 9 * D, 'image/svg+xml'),
+				file('acme/site/staging/app.js', 49001, 1 * D, 'application/javascript'),
+				file('heard/widget/v2/embed.js', 22011, 30 * D, 'application/javascript', FOREVER),
+				file('heard/fonts/inter.woff2', 98012, 60 * D, 'font/woff2', FOREVER),
+				file('readme.txt', 812, 100 * D, 'text/plain'),
+			],
+			activity: [
+				{ action: 'upload', key: 'acme/site/prod/app.js', actor: 'admin:jane@acme.com', at: ago(2 * D) },
+				{ action: 'replace', key: 'acme/site/prod/styles.css', actor: 'heard', at: ago(3 * D), version: 'v1' },
+			],
+			tokens: [{ id: 't1', app: 'heard', prefixes: ['heard/'], ops: ['put', 'get'], createdAt: ago(20 * D), createdBy: 'jane@acme.com', source: 'panel' }],
+		};
+
+		const longEmail = 'bartholomew.fitzgerald@northwind-industries-holdings.example.com';
+		const longFolder = 'northwind-industries-holdings';
+		const worst = {
+			email: longEmail,
+			files: [
+				// Long but realistic paths: hashed bundles, nested monorepo builds, versioned assets.
+				file(longFolder + '/marketing-site-2026-redesign/production/assets/js/vendor-react-dom.production.min.3f9a2c7e1b4d8f06.js', 1873412, 3 * H, 'application/javascript', FOREVER),
+				file(longFolder + '/marketing-site-2026-redesign/production/assets/fonts/SourceSerif4Variable-Italic.otf.woff2', 412880, 40 * D, 'font/woff2', FOREVER),
+				file(longFolder + '/marketing-site-2026-redesign/production/Q3-board-report-final-FINAL-v12-approved-by-legal.pdf', 48211933, 95 * D, 'application/pdf'),
+				file(longFolder + '/marketing-site-2026-redesign/production/Q3-board-report-final-FINAL-v13-approved-by-legal.pdf', 48211999, 94 * D, 'application/pdf'),
+				// One-letter, no extension, odd scripts and emoji.
+				file('j/x', 1, 400 * D, ''),
+				file('wiśniewska-kowalczyk/zdjęcia/główna-łódź.jpg', 2400000, 200 * D, 'image/jpeg'),
+				file('東京オフィス/パンフレット/会社案内_2026年度版.png', 880000, 5 * D, 'image/png'),
+				file('clients/🎉 launch party/banner final.webp', 31000, 1 * D, 'image/webp'),
+				file('ar/موقع/الصفحة-الرئيسية.css', 2048, 2 * D, 'text/css'),
+				// A huge file, a zero-byte file, an image too big for a thumbnail, an image that 404s.
+				file('media/2026/all-hands-recording-4k-uncut.mp4', 7.4 * 1024 ** 3, 12 * D, 'video/mp4'),
+				file('media/empty.txt', 0, 1 * H, 'text/plain'),
+				file('media/hero-original-uncompressed.png', 26 * 1024 * 1024, 15 * D, 'image/png'),
+				file('media/missing-thumbnail.jpg', 50000, 15 * D, 'image/jpeg'),
+				// A filename with no break opportunity at all.
+				file('builds/' + 'a3f9c27e1b4d8f06'.repeat(4) + '.js', 512, 1 * D, 'application/javascript', FOREVER),
+				// Unknown upload date.
+				{ key: 'legacy/no-date.css', size: 100, uploaded: 'not a date', type: 'text/css', cache: null },
+				// A folder with exactly one file.
+				file('solo/only.js', 999, 3 * D, 'application/javascript'),
+				// Many sibling folders so the root list is long.
+				...Array.from({ length: 24 }, (_, i) => file('client-' + String(i + 1).padStart(2, '0') + '-with-a-longer-name/prod/app.js', 1000 * (i + 1), i * D, 'application/javascript')),
+			],
+			activity: [
+				{ action: 'move', key: longFolder + '/marketing-site-2026-redesign/production/Q3-board-report-final-FINAL-v12-approved-by-legal.pdf', to: longFolder + '/marketing-site-2026-redesign/archive/2026/Q3-board-report-final-FINAL-v12-approved-by-legal.pdf', actor: 'admin:' + longEmail, at: ago(5 * 60000) },
+				{ action: 'delete', key: 'builds/' + 'a3f9c27e1b4d8f06'.repeat(4) + '.js', actor: 'northwind-marketing-site-ci', at: ago(2 * H), version: 'v9' },
+				{ action: 'replace', key: 'j/x', actor: 'operator', at: ago(1 * D), version: 'v8' },
+				{ action: 'token-create', key: 'northwind-marketing-site-ci-preview-deploys', actor: 'admin:jo@nw.io', at: ago(2 * D) },
+				{ action: 'some-future-action', key: 'unknown/action.js', actor: null, at: 'garbage' },
+				{ action: 'upload', key: '東京オフィス/パンフレット/会社案内_2026年度版.png', actor: 'admin:' + longEmail, at: ago(5 * D) },
+			],
+			tokens: [
+				{ id: 't1', app: 'northwind-marketing-site-ci-preview-dep', prefixes: Array.from({ length: 10 }, (_, i) => longFolder + '/env-' + i + '/'), ops: ['put', 'get', 'list', 'delete'], createdAt: ago(1 * D), createdBy: longEmail, source: 'panel' },
+				{ id: 't2', app: 'j', prefixes: ['j/'], ops: ['get'], createdAt: ago(2 * D), createdBy: null, source: 'panel' },
+				{ id: 't3', app: 'legacy-build', prefixes: ['legacy/'], ops: ['put'], source: 'secret' },
+			],
+		};
+		worst.versions = [
+			{ id: 'v1', at: ago(1 * H), reason: 'replace', by: 'admin:' + longEmail, size: 48211933 },
+			{ id: 'v2', at: ago(3 * D), reason: 'delete', by: 'northwind-marketing-site-ci-preview-dep', size: 0 },
+			{ id: 'v3', at: ago(20 * D), reason: 'replace', by: null, size: 1 },
+		];
+
+		const one = { email: 'jo@nw.io', files: [file('j/x.js', 1, 1 * D, 'application/javascript')], activity: [demo.activity[0]], tokens: [demo.tokens[0]] };
+		const empty = { email: 'jo@nw.io', files: [], activity: [], tokens: [] };
+		const huge = {
+			email: demo.email,
+			files: Array.from({ length: 1500 }, (_, i) => file('bulk/batch-' + String(i % 15).padStart(2, '0') + '/asset-' + String(i).padStart(5, '0') + '.js', 1000 + i * 37, i * H, 'application/javascript')),
+			activity: Array.from({ length: 100 }, (_, i) => ({ action: 'upload', key: 'bulk/asset-' + i + '.js', actor: 'admin:jane@acme.com', at: ago(i * H) })),
+			tokens: demo.tokens,
+		};
+		const data = { demo, worst, one, empty, huge }[mode];
+
+		function series(hourly, count) {
+			return Array.from({ length: count }, (_, i) => {
+				const requests = mode === 'empty' ? 0 : mode === 'one' ? (i === count - 1 ? 1 : 0) : mode === 'worst' ? (i % 7 === 3 ? 9876543 : i % 3 ? 0 : 12) : 200 + ((i * 97) % 400);
+				return { t: new Date(now - (count - i) * (hourly ? H : D)).toISOString(), requests, bytes: requests * 48211 };
+			});
+		}
+
+		function traffic(range) {
+			const hourly = range === '24h';
+			const points = series(hourly, hourly ? 24 : range === '7d' ? 7 : 30);
+			const requests = points.reduce((sum, p) => sum + p.requests, 0);
+			const paths = data.files.slice(0, 10).map((f, i) => ({ path: '/' + f.key, requests: Math.max(1, Math.round(requests / (i + 2))), bytes: f.size * 3 }));
+			const missing =
+				mode === 'worst'
+					? [
+							{ path: '/wp-login.php', requests: 18234, bytes: 0 },
+							{ path: '/' + longFolder + '/marketing-site-2026-redesign/production/assets/js/vendor-react-dom.production.min.0000000000000000.js', requests: 1, bytes: 0 },
+							{ path: '/%E2%9C%93%20weird%20path', requests: 3, bytes: 0 },
+						]
+					: [];
+			return { connected: true, hourly, totals: { requests, bytes: requests * 48211, cached: Math.round(requests * 0.973) }, series: points, top: requests ? paths : [], missing };
+		}
+
+		function answer(path, method) {
+			const [name, query = ''] = path.split('?');
+			const q = new URLSearchParams(query);
+			if (method !== 'GET') {
+				if (name === 'purge') return { purged: true };
+				if (name === 'move') return { key: q.get('to') };
+				if (name === 'tokens') return { token: 'dxd_' + 'Zx9'.repeat(14) };
+				return { ok: true };
+			}
+			switch (name) {
+				case 'me':
+					return { email: data.email, canDelete: true };
+				case 'files':
+					return { objects: data.files.map((f) => ({ ...f })), truncated: mode === 'worst' };
+				case 'stats':
+					return mode === 'worst' ? { requestCount: 1234567, lastServed: ago(30000) } : { requestCount: mode === 'one' ? 1 : 0, lastServed: null };
+				case 'versions':
+					return { versions: mode === 'worst' ? worst.versions : [] };
+				case 'activity':
+					return { events: data.activity, cursor: mode === 'huge' ? 'more' : null };
+				case 'tokens':
+					return { tokens: data.tokens };
+				case 'traffic':
+					return traffic(q.get('range') || '24h');
+				case 'usage':
+					return { counters: data.files.slice(0, 20).map((f, i) => ({ key: f.key, requestCount: mode === 'worst' ? 10 ** (i % 8) : i, lastServed: i % 4 ? ago(i * D) : null })), cursor: null };
+				case 'unused':
+					return { served: {}, edge: { paths: [], days: 30, complete: mode !== 'worst' } };
+			}
+			return null;
+		}
+
+		// `&delay=1500` answers late, each endpoint at a different time, the way a slow connection does.
+		const delay = Number(params.get('delay')) || 0;
+		const STAGGER = { me: 1.6, files: 1, stats: 0.8, versions: 1.3, preview: 1.1, activity: 1, tokens: 1, traffic: 1.2 };
+		const wait = (name) => new Promise((resolve) => setTimeout(resolve, delay * (STAGGER[name] || 1)));
+
+		const realFetch = window.fetch.bind(window);
+		window.fetch = async (input, init = {}) => {
+			const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+			if (url.origin !== location.origin || !url.pathname.startsWith('/admin/api/')) return realFetch(input, init);
+			const path = url.pathname.slice('/admin/api/'.length) + url.search;
+			const method = (init.method || 'GET').toUpperCase();
+			if (delay) await wait(path.split('?')[0]);
+			if (path.startsWith('preview')) {
+				const text = mode === 'worst' ? '/* ' + longEmail + ' */\n' + ('const x = "' + 'a3f9c27e1b4d8f06'.repeat(30) + '";\n').repeat(40) : 'console.log("hello");\n';
+				return new Response(text, { headers: { 'Content-Type': 'text/plain', 'X-DXD-Truncated': String(mode === 'worst') } });
+			}
+			const body = answer(path, method);
+			if (body === null) return new Response(JSON.stringify({ error: 'Not in fixture' }), { status: 404 });
+			return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+		};
+	})();
+</script>

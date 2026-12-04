@@ -29,6 +29,7 @@ import {
 import { ALL_PREFIXES, OBJECT_OPS } from '../services/scopes.js';
 import { listTokens, mintToken, revokeToken } from '../services/tokens.js';
 import { loadTraffic, requestedPaths } from '../services/traffic.js';
+import adminDevFixtures from '../templates/html/admin-dev-fixtures.html';
 import adminHtml from '../templates/html/admin.html';
 import { MAX_LIST_PAGES } from '../utils/files.js';
 import { purgeObjectKey } from '../utils/purge.js';
@@ -134,7 +135,12 @@ function page(env, url) {
 		"form-action 'none'",
 		"frame-ancestors 'none'",
 	].join('; ');
-	const html = adminHtml.replace(/{{NONCE}}/g, nonce).replace(/{{PUBLIC_ORIGIN}}/g, escapeHtml(assetOrigin));
+	// Worst-case data toggle for local checks only; production never sends it.
+	const fixtures = env?.ENVIRONMENT === 'development' ? adminDevFixtures : '';
+	const html = adminHtml
+		.replace('<!--DEV_FIXTURES-->', fixtures)
+		.replace(/{{NONCE}}/g, nonce)
+		.replace(/{{PUBLIC_ORIGIN}}/g, escapeHtml(assetOrigin));
 	return new Response(html, {
 		headers: { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': csp, ...SECURITY_HEADERS },
 	});
