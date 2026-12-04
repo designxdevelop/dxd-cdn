@@ -34,7 +34,10 @@ export const VERSION_MAX_BYTES = 100 * 1024 * 1024;
 
 export const VERSION_ID = /^\d{13}-[0-9a-f]{8}$/;
 const ACTIVITY_PAGE_SIZE = 100;
+/** Per-field budget so all activity metadata combined stays safely below R2's 2048-byte limit. */
+const MAX_PACKED_FIELD_LEN = 500;
 
+/** @param {number} time */
 function stamp(time) {
 	return String(MAX_STAMP - time).padStart(13, '0');
 }
@@ -49,11 +52,23 @@ function idTime(id) {
 	return new Date(MAX_STAMP - Number(id.slice(0, 13))).toISOString();
 }
 
-/** Custom metadata travels in headers, so keep values ASCII and short. */
-function pack(value) {
-	return encodeURI(String(value)).slice(0, 1500);
+/**
+ * Custom metadata travels in headers, so keep values ASCII, bounded, and never
+ * sliced in the middle of a `%XX` escape sequence.
+ * @param {unknown} value
+ * @param {number} [maxLen]
+ * @returns {string}
+ */
+function pack(value, maxLen = MAX_PACKED_FIELD_LEN) {
+	const encoded = encodeURI(String(value));
+	if (encoded.length <= maxLen) return encoded;
+	let cut = encoded.slice(0, maxLen);
+	// Avoid slicing mid-%XX escape sequence.
+	cut = cut.replace(/%[0-9A-Fa-f]?$/, '');
+	return cut;
 }
 
+/** @param {unknown} value */
 function unpack(value) {
 	if (typeof value !== 'string') return '';
 	try {
@@ -79,13 +94,22 @@ export function versionKey(key, id) {
  */
 export async function recordActivity(env, event) {
 	try {
-		const customMetadata = { actor: pack(event.actor), action: pack(event.action), key: pack(event.key) };
-		if (event.to) customMetadata.to = pack(event.to);
+		/** @type {Record<string, string>} */
+		const customMetadata = {
+			actor: pack(event.actor, 200),
+			action: pack(event.action, 40),
+			key: pack(event.key, 600),
+		};
+		if (event.to) customMetadata.to = pack(event.to, 600);
 		if (Number.isFinite(event.size)) customMetadata.size = String(event.size);
 		if (event.version) customMetadata.version = event.version;
 		await env.CDN_BUCKET.put(`${ACTIVITY_KEY_PREFIX}${newId()}`, '', { customMetadata });
 	} catch (error) {
-		console.error('Activity not recorded', { action: event.action, key: event.key, error: error.message });
+		console.error('Activity not recorded', {
+			action: event.action,
+			key: event.key,
+			error: error instanceof Error ? error.message : String(error),
+		});
 	}
 }
 
@@ -123,34 +147,82 @@ export async function listActivity(env, cursor) {
  * @param {string} key
  * @param {string} actor
  * @param {'replaced'|'deleted'} reason
- * @param {{ prune?: boolean }} [options]
+ * @param {{ prune?: boolean, existing?: R2Object|null }} [options]
  * @returns {Promise<{ id: string|null, size: number } | null>} null when nothing was there. `id` is null when the copy was not kept.
  */
 export async function snapshotVersion(env, key, actor, reason, options = {}) {
+	if ('existing' in options) {
+		if (!options.existing) return null;
+		if (options.existing.size > VERSION_MAX_BYTES) {
+			return { id: null, size: options.existing.size };
+		}
+	}
+
 	let current;
 	try {
 		current = await env.CDN_BUCKET.get(key);
 	} catch (error) {
-		console.error('Version not kept', { key, error: error.message });
+		console.error('Version not kept', { key, error: error instanceof Error ? error.message : String(error) });
 		return null;
 	}
 	if (!current) return null;
 
 	try {
 		if (current.size > VERSION_MAX_BYTES) {
-			await current.body.cancel();
+			await current.body?.cancel?.();
 			return { id: null, size: current.size };
 		}
 		const id = newId();
 		await env.CDN_BUCKET.put(versionKey(key, id), current.body, {
 			httpMetadata: current.httpMetadata,
-			customMetadata: { by: pack(actor), reason },
+			customMetadata: { by: pack(actor, 200), reason },
 		});
 		if (options.prune !== false) await pruneVersions(env, key);
 		return { id, size: current.size };
 	} catch (error) {
-		console.error('Version not kept', { key, error: error.message });
+		try {
+			await current.body?.cancel?.();
+		} catch {
+			// Already consumed or cancelled
+		}
+		console.error('Version not kept', { key, error: error instanceof Error ? error.message : String(error) });
 		return { id: null, size: current.size };
+	}
+}
+
+/**
+ * Best-effort migration of kept versions when a file is renamed/moved so
+ * history stays attached to the new key.
+ * @param {Object} env
+ * @param {string} fromKey
+ * @param {string} toKey
+ * @returns {Promise<void>}
+ */
+export async function moveVersions(env, fromKey, toKey) {
+	try {
+		const prefix = versionKey(fromKey, '');
+		const page = await env.CDN_BUCKET.list({ prefix, limit: VERSIONS_KEPT + 5 });
+		for (const entry of page.objects) {
+			const id = entry.key.slice(prefix.length);
+			if (!VERSION_ID.test(id)) continue;
+			const oldCopy = await env.CDN_BUCKET.get(entry.key);
+			if (!oldCopy) continue;
+			try {
+				await env.CDN_BUCKET.put(versionKey(toKey, id), oldCopy.body, {
+					httpMetadata: oldCopy.httpMetadata,
+					customMetadata: oldCopy.customMetadata,
+				});
+				await env.CDN_BUCKET.delete(entry.key);
+			} catch {
+				try {
+					await oldCopy.body?.cancel?.();
+				} catch {
+					// ignore
+				}
+			}
+		}
+	} catch (error) {
+		console.error('Versions not moved', { fromKey, toKey, error: error instanceof Error ? error.message : String(error) });
 	}
 }
 
@@ -166,7 +238,7 @@ export async function pruneVersions(env, key) {
 		const extra = page.objects.slice(VERSIONS_KEPT).map((object) => object.key);
 		if (extra.length) await env.CDN_BUCKET.delete(extra);
 	} catch (error) {
-		console.error('Old versions not pruned', { key, error: error.message });
+		console.error('Old versions not pruned', { key, error: error instanceof Error ? error.message : String(error) });
 	}
 }
 
@@ -200,6 +272,8 @@ export async function listVersions(env, key) {
  */
 export async function pruneHistory(env, now = Date.now()) {
 	const removed = { versions: 0, events: 0 };
+	let versionsTruncated = false;
+	let eventsTruncated = false;
 
 	// Versions sort by object key first, so every one has to be looked at.
 	const versionCutoff = stamp(now - VERSION_RETENTION_DAYS * DAY_MS);
@@ -216,6 +290,7 @@ export async function pruneHistory(env, now = Date.now()) {
 		removed.versions += expired.length;
 		if (!listed.truncated) break;
 		cursor = listed.cursor;
+		if (page === 19) versionsTruncated = true;
 	}
 
 	// Activity ids are the whole name, so everything past the cut-off is expired.
@@ -226,8 +301,12 @@ export async function pruneHistory(env, now = Date.now()) {
 		await env.CDN_BUCKET.delete(listed.objects.map((object) => object.key));
 		removed.events += listed.objects.length;
 		if (!listed.truncated) break;
+		if (page === 19) eventsTruncated = true;
 	}
 
+	if (versionsTruncated || eventsTruncated) {
+		console.warn('history prune reached page cap', { versionsTruncated, eventsTruncated, removed });
+	}
 	console.log('history pruned', removed);
 	return removed;
 }

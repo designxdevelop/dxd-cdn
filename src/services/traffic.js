@@ -17,6 +17,7 @@
 import { publicOrigin } from './objects.js';
 
 const ENDPOINT = 'https://api.cloudflare.com/client/v4/graphql';
+const GRAPHQL_TIMEOUT_MS = 10_000;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -59,6 +60,7 @@ async function run(config, body) {
 		method: 'POST',
 		headers: { Authorization: `Bearer ${config.token}`, 'Content-Type': 'application/json' },
 		body: JSON.stringify({ query: `{ viewer { zones(filter: { zoneTag: ${JSON.stringify(config.zone)} }) { ${body} } } }` }),
+		signal: AbortSignal.timeout(GRAPHQL_TIMEOUT_MS),
 	});
 	let payload = null;
 	try {

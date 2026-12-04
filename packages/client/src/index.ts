@@ -1,7 +1,9 @@
 export {
   DxdCdnClient,
+  DxdCdnError,
   type DxdCdnClientOptions,
   type GetObjectMetaResult,
+  type HeadObjectResult,
   type ListedObject,
   type ListObjectsInput,
   type ListObjectsResult,

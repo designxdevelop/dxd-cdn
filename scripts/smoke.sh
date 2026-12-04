@@ -162,23 +162,19 @@ echo
 echo "== Reserved platform key space =="
 check 'PUT into _cdn/ is rejected' 400 "$(put '_cdn/analytics/forged.json' '{"requestCount":999999}')"
 check 'PUT into analytics/ is rejected' 400 "$(put 'analytics/forged.json' '{"requestCount":999999}')"
+check 'PUT into gh/ is rejected' 400 "$(put 'gh/repo/v1/forged.js' 'x')"
 check 'public GET of _cdn/ is 404' 404 "$(status "$ORIGIN/_cdn/analytics/anything.json")"
+check 'public GET of percent-encoded _cdn/ is 404' 404 "$(status "$ORIGIN/%5fcdn/tokens/anything.json")"
+check 'public GET of /gh/_cdn/ is 404' 404 "$(status "$ORIGIN/gh/_cdn/tokens/anything.json")"
 check 'public GET of analytics/ is 404' 404 "$(status "$ORIGIN/analytics/anything.json")"
 check 'a key that merely starts the same way is fine' 201 "$(put "analytics-dashboard/$PREFIX/a.js" 'x')"
 curl -sS -o /dev/null -X DELETE -H "Authorization: Bearer $UPLOAD_PASSWORD" "$ORIGIN/api/delete-file?file=analytics-dashboard/$PREFIX/a.js"
 
 echo
-echo "== Request analytics actually record =="
-for _ in 1 2 3; do curl -sS -o /dev/null "$ORIGIN/$PREFIX/app/prod/config.js"; sleep 0.2; done
-sleep 1
-COUNTED="$(curl -sS -H "Authorization: Bearer $UPLOAD_PASSWORD" "$ORIGIN/api/file-stats?file=$PREFIX/app/prod/config.js" | grep -o '"requestCount":[0-9]*' | cut -d: -f2)"
-if [[ "${COUNTED:-0}" -ge 1 ]]; then
-	printf 'ok   %-58s %s\n' 'public GETs are counted (was always 0)' "requestCount=$COUNTED"
-	PASS=$((PASS + 1))
-else
-	printf 'FAIL %-58s %s\n' 'public GETs are counted (was always 0)' "requestCount=${COUNTED:-none}"
-	FAIL=$((FAIL + 1))
-fi
+echo "== Request analytics =="
+for _ in 1 2 3; do curl -sS -o /dev/null "$ORIGIN/$PREFIX/app/prod/config.js"; done
+check 'GET /api/file-stats responds 200' 200 \
+	"$(status -H "Authorization: Bearer $UPLOAD_PASSWORD" "$ORIGIN/api/file-stats?file=$PREFIX/app/prod/config.js")"
 
 echo
 echo "== Cache tags and admin pages =="

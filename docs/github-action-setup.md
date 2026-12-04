@@ -62,21 +62,22 @@ env:
 
 ### 3. Add GitHub Secrets
 
-Prefer the Objects API. Do **not** give client repos R2 API tokens — rclone/S3 bypasses per-object `Cache-Control`.
+Always publish through the Objects API with a **scoped app token** (never R2 S3 tokens and never the whole-bucket `UPLOAD_PASSWORD`).
 
-Go to **Settings → Secrets and variables → Actions** and add:
+1. Open `https://cdn-admin.designxdevelop.com/admin` → **Tokens** tab and create a token scoped to `{client-name}/` with `put` and `get` permissions.
+2. In your client repository, go to **Settings → Secrets and variables → Actions** and add:
 
 | Secret Name | Description |
 |-------------|-------------|
-| `DXD_CDN_UPLOAD_PASSWORD` | Same value as the CDN Worker `UPLOAD_PASSWORD` secret |
+| `DXD_CDN_TOKEN` | Scoped app token limited to `{client-name}/` |
 
-Optional: `DXD_CDN_ORIGIN` (defaults to `https://cdn.designxdevelop.com`).
+The workflow template publishes every file in `BUILD_DIR` via `PUT /api/objects`, sets `immutable` caching on content-hashed filenames, sets browser-revalidating caching + automatic edge purge on live filenames, and never exposes R2 credentials.
 
-Publish with `@dxd/cdn` (`putObject` / `publishHashedAsset`) or `PUT /api/objects`. See [api-objects.md](./api-objects.md).
+For Node/TypeScript projects you can also publish directly with `@dxd/cdn` (`putObject` / `publishHashedAsset`). See [api-objects.md](./api-objects.md).
 
 #### Legacy rclone / R2 tokens
 
-Older workflows used `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `CLOUDFLARE_ACCOUNT_ID` with rclone. Treat that as legacy: it does not set per-object cache metadata, and live URLs can stick in browsers as `immutable`. Do not add new client repos on this path.
+Older workflows used `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `CLOUDFLARE_ACCOUNT_ID` with rclone. Treat that as legacy: direct R2 writes bypass per-object cache metadata and skip edge cache purge. Do not add new client repos on this path.
 
 ### 4. Configure Build Step (If Needed)
 
@@ -199,9 +200,9 @@ If you still deploy with rclone, public GET falls back to browser revalidation f
 
 ## File Browser
 
-You can browse and manage uploaded files at:
+You can browse and manage uploaded files in the Admin Panel (behind Cloudflare Access):
 ```
-https://cdn.designxdevelop.com/browse
+https://cdn-admin.designxdevelop.com/admin
 ```
 
 Features:

@@ -9,19 +9,45 @@ export const LATEST_CACHE_CONTROL = MUTABLE_CACHE_CONTROL;
 
 export const DEFAULT_CDN_ORIGIN = 'https://cdn.designxdevelop.com';
 
+const RESERVED_PREFIXES = ['api/', 'admin/', '_cdn/', 'analytics/', 'gh/'];
+const RESERVED_EXACT = new Set([
+  'api',
+  'admin',
+  '_cdn',
+  'analytics',
+  'gh',
+  'upload',
+  'browse',
+  'convert',
+  'speed-test',
+  'favicon.ico',
+]);
+
 /**
- * Join key segments. Strips slashes; rejects `..`.
+ * Join key segments. Strips slashes; rejects `.` / `..` segments, query/hash
+ * characters, control characters, and reserved platform prefixes.
  * Prefer `{client}/{project}/{env}/…`.
  */
 export function joinKey(...parts: Array<string | number>): string {
-  const key = parts
-    .map((p) => String(p).replace(/^\/+|\/+$/g, ''))
+  const raw = parts
+    .map((p) => String(p).replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
     .filter(Boolean)
     .join('/');
-  if (!key || key.includes('..')) {
+
+  if (!raw || /[\x00-\x1f\x7f?#]/.test(raw)) {
     throw new Error(`Invalid CDN object key: ${JSON.stringify(parts)}`);
   }
-  return key;
+
+  const segments = raw.split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+    throw new Error(`Invalid CDN object key: ${JSON.stringify(parts)}`);
+  }
+
+  if (RESERVED_EXACT.has(raw) || RESERVED_PREFIXES.some((prefix) => raw.startsWith(prefix))) {
+    throw new Error(`Reserved CDN object key: ${JSON.stringify(parts)}`);
+  }
+
+  return raw;
 }
 
 /**
@@ -38,9 +64,14 @@ export function hashedFilename(liveName: string, hash: string): string {
   return `${trimmed.slice(0, dot)}.${digest}${trimmed.slice(dot)}`;
 }
 
-/** Public URL; optional `?v=` for extra busting of mutable objects. */
+/** Public URL with each path segment percent-encoded; optional `?v=` for extra busting of mutable objects. */
 export function publicUrl(origin: string, key: string, cacheBust?: string | number): string {
-  const base = `${origin.replace(/\/$/, '')}/${key.replace(/^\//, '')}`;
+  const encodedPath = key
+    .replace(/^\/+/, '')
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+  const base = `${origin.replace(/\/$/, '')}/${encodedPath}`;
   if (cacheBust === undefined || cacheBust === '') return base;
   return `${base}?v=${encodeURIComponent(String(cacheBust))}`;
 }

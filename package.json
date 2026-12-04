@@ -11,7 +11,8 @@
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "start": "wrangler dev",
-    "typecheck": "npm run typecheck -w @dxd/cdn",
+    "typecheck": "tsc -p tsconfig.json && npm run typecheck -w @dxd/cdn",
+    "build:client": "npm run build -w @dxd/cdn",
     "test": "npm run test -w @dxd/cdn && vitest run"
   },
   "devDependencies": {

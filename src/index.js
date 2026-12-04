@@ -2,14 +2,24 @@
  * DXD CDN - Cloudflare Worker
  *
  * A hybrid CDN that supports:
- * 1. Admin panel for uploads and browsing, behind Cloudflare Access
- * 2. GitHub proxy with versioning and minification, under /gh/
- * 3. Direct R2 file serving for uploaded assets
+ * 1. Admin panel for uploads and browsing, isolated on its own origin behind Cloudflare Access
+ * 2. Programmatic Objects API (/api/objects) and CdnObjects service binding
+ * 3. GitHub proxy with versioning and minification, under /gh/
+ * 4. Direct R2 file serving with Range media streaming and Workers Analytics Engine telemetry
  */
 
-import { CONTENT_TYPES, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL, PREVIEW_TYPES } from './config/constants.js';
-import { handleFilesApi, handleFileStatsApi, handleFileContentApi, handleDeleteFileApi } from './handlers/api.js';
+import {
+	CONTENT_TYPES,
+	IMMUTABLE_CACHE_CONTROL,
+	MUTABLE_CACHE_CONTROL,
+	PREVIEW_TYPES,
+	SANDBOXED_PUBLIC_TYPES,
+	STREAMABLE_TYPES,
+	fileExtension,
+	isReservedKey,
+} from './config/constants.js';
 import { handleAdmin } from './handlers/admin.js';
+import { handleDeleteFileApi, handleFileContentApi, handleFileStatsApi, handleFilesApi } from './handlers/api.js';
 import {
 	handleDeleteObjectApi,
 	handleGetObjectApi,
@@ -17,33 +27,130 @@ import {
 	handleListObjectsApi,
 	handlePutObjectApi,
 } from './handlers/objects-api.js';
-import { handleR2Response, handleGitHubResponse } from './handlers/responses.js';
-import { handleMp4Stream } from './handlers/streaming.js';
+import { handleGitHubResponse, handleR2Response } from './handlers/responses.js';
+import { attachmentDisposition, handleMediaStream } from './handlers/streaming.js';
 import { PUBLIC_READ_METHODS, isGitHubProxyPath, legacyGitHubProxyPathname, parseGitHubProxyPath } from './routing.js';
+import { recordServe } from './services/analytics.js';
 import { CdnObjects } from './services/cdn-objects.js';
-import { getLatestRelease } from './services/github.js';
+import { getLatestRelease, isAllowedGithubRepo, isValidGithubProxyTarget } from './services/github.js';
 import { pruneHistory } from './services/history.js';
-import { isReservedKey } from './services/objects.js';
+import { adminOrigin } from './services/objects.js';
 import { handleSpecialPages } from './templates/pages.js';
-import { applyPublicCacheHeaders, cacheHeadersForObject, liveEdgeMaxAge, notModifiedResponse } from './utils/cache.js';
-import { handleCorsPreflightRequest, getCorsHeaders, jsonApiHeaders } from './utils/cors.js';
-import { trackFileRequest } from './utils/files.js';
+import {
+	applyPublicCacheHeaders,
+	cacheHeadersForObject,
+	getPreconditionStatus,
+	liveEdgeMaxAge,
+	notModifiedResponse,
+	preconditionResponse,
+} from './utils/cache.js';
+import { getCorsHeaders, handleCorsPreflightRequest, jsonApiHeaders } from './utils/cors.js';
 import { failedOnlyIfStatus, getR2Object, hasR2Body, headR2Object } from './utils/r2.js';
 
 export { CdnObjects };
 
+/**
+ * Route table for `/api/*` endpoints so every API path returns a consistent
+ * 405 with an accurate `Allow` header rather than falling through to R2.
+ * @type {Record<string, Record<string, (request: Request, env: Object, url: URL) => Promise<Response>>>}
+ */
+const API_ROUTES = {
+	'/api/files': {
+		GET: (request, env, url) => handleFilesApi(request, url, env),
+	},
+	'/api/file-stats': {
+		GET: (request, env, url) => handleFileStatsApi(request, url, env),
+	},
+	'/api/file-content': {
+		GET: (request, env, url) => handleFileContentApi(request, url, env),
+	},
+	'/api/delete-file': {
+		DELETE: (request, env, url) => handleDeleteFileApi(request, url, env),
+	},
+	'/api/objects': {
+		GET: handleGetObjectApi,
+		HEAD: handleHeadObjectApi,
+		PUT: handlePutObjectApi,
+		DELETE: handleDeleteObjectApi,
+	},
+	'/api/objects/list': {
+		GET: handleListObjectsApi,
+	},
+};
+
+const ADMIN_NO_STORE_HEADERS = {
+	'Cache-Control': 'private, no-store',
+	'X-Content-Type-Options': 'nosniff',
+	'X-Frame-Options': 'DENY',
+};
+
 export default {
 	/** Nightly: expire kept versions and old activity (the cron in wrangler.toml). */
 	async scheduled(_controller, env, ctx) {
-		ctx.waitUntil(pruneHistory(env));
+		ctx.waitUntil(
+			pruneHistory(env).catch((error) => {
+				console.error('Scheduled history prune failed:', { error: error instanceof Error ? error.message : String(error) });
+			}),
+		);
 	},
 
 	async fetch(request, env, ctx) {
 		try {
 			const url = new URL(request.url);
 			const path = url.pathname.slice(1); // Remove leading slash
+			const configuredAdminOrigin = adminOrigin(env);
+			const isAdminHost = Boolean(configuredAdminOrigin && url.origin === configuredAdminOrigin);
 
-			// Handle CORS preflight requests
+			// ========== DEDICATED ADMIN ORIGIN (cdn-admin.designxdevelop.com) ==========
+			// Never serve public R2 assets, /gh/, /convert, /speed-test, or permissive CORS on the admin origin.
+			if (isAdminHost) {
+				if (request.method === 'OPTIONS') {
+					return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD, PUT, POST, DELETE', ...ADMIN_NO_STORE_HEADERS } });
+				}
+				if (path === 'favicon.ico') {
+					return new Response(null, { status: 204 });
+				}
+				if (url.pathname === '/') {
+					if (request.method === 'GET' || request.method === 'HEAD') {
+						return new Response(null, { status: 302, headers: { Location: '/admin', ...ADMIN_NO_STORE_HEADERS } });
+					}
+					return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD', ...ADMIN_NO_STORE_HEADERS } });
+				}
+				if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
+					return handleAdmin(request, env, url);
+				}
+				return new Response('Not found', {
+					status: 404,
+					headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...ADMIN_NO_STORE_HEADERS },
+				});
+			}
+
+			// ========== ADMIN ROUTES ON PUBLIC ORIGIN ==========
+			if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
+				// Never emit Access-Control-Allow-Origin: * on /admin/* preflights.
+				if (request.method === 'OPTIONS') {
+					return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD, PUT, POST, DELETE', ...ADMIN_NO_STORE_HEADERS } });
+				}
+				// When a dedicated ADMIN_ORIGIN is configured, redirect browser visits and refuse API calls on the asset origin.
+				if (configuredAdminOrigin) {
+					if (url.pathname.startsWith('/admin/api/')) {
+						return new Response(JSON.stringify({ error: 'Admin API is only available on the admin origin' }), {
+							status: 403,
+							headers: { 'Content-Type': 'application/json', ...ADMIN_NO_STORE_HEADERS },
+						});
+					}
+					if (request.method === 'GET' || request.method === 'HEAD') {
+						return new Response(null, {
+							status: 302,
+							headers: { Location: `${configuredAdminOrigin}/admin`, ...ADMIN_NO_STORE_HEADERS },
+						});
+					}
+					return new Response('Forbidden', { status: 403, headers: ADMIN_NO_STORE_HEADERS });
+				}
+				return handleAdmin(request, env, url);
+			}
+
+			// Handle CORS preflight requests for public & token-authenticated API routes
 			if (request.method === 'OPTIONS') {
 				return handleCorsPreflightRequest();
 			}
@@ -53,76 +160,52 @@ export default {
 				return new Response(null, { status: 204 });
 			}
 
-			// ========== NEW ROUTES (Marketing CDN Features) ==========
-
-			// Admin panel, behind Cloudflare Access. Matched before anything
-			// else so no object key can ever answer under /admin.
-			if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
-				return handleAdmin(request, env, url);
-			}
-
 			// The password pages are gone; their bookmarks land on the panel.
 			if (url.pathname === '/upload' || url.pathname === '/browse') {
 				if (request.method === 'GET' || request.method === 'HEAD') {
-					return new Response(null, { status: 302, headers: { Location: '/admin', 'Cache-Control': 'private, no-store' } });
+					const target = configuredAdminOrigin ? `${configuredAdminOrigin}/admin` : '/admin';
+					return new Response(null, { status: 302, headers: { Location: target, 'Cache-Control': 'private, no-store' } });
 				}
 				return new Response('Moved to /admin', { status: 410, headers: { 'Cache-Control': 'private, no-store' } });
 			}
 
-			// Operator-only JSON routes
-			if (url.pathname === '/api/files' && request.method === 'GET') {
-				return handleFilesApi(request, url, env);
-			}
-
-			if (url.pathname === '/api/file-stats' && request.method === 'GET') {
-				return handleFileStatsApi(request, url, env);
-			}
-
-			if (url.pathname === '/api/file-content' && request.method === 'GET') {
-				return handleFileContentApi(request, url, env);
-			}
-
-			if (url.pathname === '/api/delete-file' && request.method === 'DELETE') {
-				return handleDeleteFileApi(request, url, env);
-			}
-
-			if (url.pathname === '/api/objects') {
-				if (request.method === 'PUT') {
-					return handlePutObjectApi(request, env, url);
+			// ========== API ROUTES ==========
+			if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+				const handlers = API_ROUTES[url.pathname];
+				if (!handlers) {
+					return new Response(JSON.stringify({ error: 'Not found' }), {
+						status: 404,
+						headers: jsonApiHeaders(),
+					});
 				}
-				if (request.method === 'GET') {
-					return handleGetObjectApi(request, env, url);
+				const handler = handlers[request.method];
+				if (!handler) {
+					return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
+						status: 405,
+						headers: { ...jsonApiHeaders(), Allow: Object.keys(handlers).join(', ') },
+					});
 				}
-				if (request.method === 'HEAD') {
-					return handleHeadObjectApi(request, env, url);
-				}
-				if (request.method === 'DELETE') {
-					return handleDeleteObjectApi(request, env, url);
-				}
-				return new Response('Method Not Allowed', {
-					status: 405,
-					headers: { Allow: 'GET, HEAD, PUT, DELETE', 'Cache-Control': 'no-store' },
-				});
+				return handler(request, env, url);
 			}
 
-			if (url.pathname === '/api/objects/list' && request.method === 'GET') {
-				return handleListObjectsApi(request, env, url);
-			}
-
-			// ========== EXISTING ROUTES ==========
-
-			// Handle special pages (speed-test, convert)
+			// ========== TOOL PAGES & ROOT ==========
 			if (path === 'speed-test' || path === 'convert') {
+				if (!PUBLIC_READ_METHODS.includes(request.method)) {
+					return methodNotAllowed();
+				}
 				return handleSpecialPages(path);
 			}
 
-			// Handle root URL
 			if (!path) {
+				if (!PUBLIC_READ_METHODS.includes(request.method)) {
+					return methodNotAllowed();
+				}
 				return new Response('DXD CDN is running', {
 					status: 200,
 					headers: {
-						'Content-Type': 'text/plain',
+						'Content-Type': 'text/plain; charset=utf-8',
 						'Cache-Control': 'public, max-age=3600',
+						'X-Content-Type-Options': 'nosniff',
 						...getCorsHeaders(),
 					},
 				});
@@ -150,11 +233,10 @@ export default {
 			return handleDirectR2Request(request, env, ctx, url, path);
 		} catch (error) {
 			console.error('CDN Error:', {
-				error: error.message,
-				stack: error.stack,
+				error: error instanceof Error ? error.message : String(error),
+				stack: error instanceof Error ? error.stack : undefined,
 				url: request.url,
 				method: request.method,
-				path: new URL(request.url).pathname,
 			});
 
 			return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
@@ -171,34 +253,42 @@ export default {
  */
 async function handleGitHubProxyRequest(request, env, ctx, proxy) {
 	const { repo, version } = proxy;
-	let filePath = proxy.filePath;
-	let response = null;
+	const originalFilePath = proxy.filePath;
 
-	// Check if .min version is requested
-	const shouldMinify = filePath.endsWith('.min.js') || filePath.endsWith('.min.css');
-	if (shouldMinify) {
-		filePath = filePath.replace('.min', '');
+	// Never let /gh/ reach platform-reserved R2 namespaces (e.g. /gh/_cdn/tokens/...)
+	// or traverse outside the configured GitHub owner/allowlist.
+	if (!isValidGithubProxyTarget(repo, version, originalFilePath) || isReservedKey(`${repo}/${version}/${originalFilePath}`)) {
+		return new Response('File not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+	}
+	if (!isAllowedGithubRepo(repo, env)) {
+		return new Response('File not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
 	}
 
-	const extension = filePath.split('.').pop().toLowerCase();
+	// Only strip a trailing `.min` directly before `.js` or `.css`.
+	const shouldMinify = /\.(?:min\.js|min\.css)$/.test(originalFilePath);
+	const sourceFilePath = shouldMinify ? originalFilePath.replace(/\.min(\.(?:js|css))$/, '$1') : originalFilePath;
+	const extension = fileExtension(sourceFilePath);
 
 	try {
-		// First try R2 bucket with exact path
-		const r2Path = `${repo}/${version}/${filePath}${shouldMinify ? '.min' : ''}`;
+		// Check R2 mirror using the exact requested filename (`app.min.js`, not `app.js.min`).
+		const r2Path = `${repo}/${version}/${originalFilePath}`;
 		let r2Object = await env.CDN_BUCKET.get(r2Path);
 
-		// If version is 'latest', also check R2 for the actual version
+		// If version is 'latest', also check R2 for the resolved release tag
 		if (!r2Object && version === 'latest') {
 			const release = await getLatestRelease(repo, env);
 			const latestVersion = release.tag_name;
-			const latestPath = `${repo}/${latestVersion}/${filePath}${shouldMinify ? '.min' : ''}`;
-			r2Object = await env.CDN_BUCKET.get(latestPath);
+			const latestPath = `${repo}/${latestVersion}/${originalFilePath}`;
+			if (!isReservedKey(latestPath)) {
+				r2Object = await env.CDN_BUCKET.get(latestPath);
+			}
 		}
 
+		let response;
 		if (r2Object) {
 			response = await handleR2Response(r2Object, extension, request);
 		} else {
-			response = await handleGitHubResponse(repo, version, filePath, env, ctx, shouldMinify, request);
+			response = await handleGitHubResponse(repo, version, sourceFilePath, env, shouldMinify, request);
 		}
 
 		const headers = new Headers(response.headers);
@@ -209,31 +299,93 @@ async function handleGitHubProxyRequest(request, env, ctx, proxy) {
 		headers.set('Access-Control-Allow-Origin', '*');
 		headers.set('CF-Cache-Status', r2Object ? 'R2_HIT' : 'R2_MISS');
 
-		// Prefer object ETag; fall back to synthetic
-		if (!headers.get('ETag')) {
-			headers.set('ETag', `"${repo}-${version}-${filePath}"`);
+		const etag = headers.get('ETag');
+		const notModified = notModifiedResponse(request, etag, headers);
+		if (notModified) {
+			try {
+				await response.body?.cancel?.();
+			} catch {
+				// ignore
+			}
+			return notModified;
 		}
 
-		// Create final response
-		response = new Response(response.body, {
+		if (request.method !== 'HEAD' && request.headers.get('Sec-Fetch-Site') !== 'same-origin') {
+			recordServe(env, ctx, {
+				key: `gh/${repo}/${version}/${originalFilePath}`,
+				status: response.status,
+				bytes: Number(headers.get('Content-Length')) || 0,
+				method: request.method,
+				ranged: false,
+				source: 'github',
+			});
+		}
+
+		return new Response(response.body, {
 			headers,
 			status: response.status,
 			statusText: response.statusText,
 		});
-
-		return response;
 	} catch (error) {
 		console.error('File fetch error:', {
-			error: error.message,
-			stack: error.stack,
+			error: error instanceof Error ? error.message : String(error),
 			repo,
 			version,
-			filePath,
+			filePath: sourceFilePath,
 			extension,
 			shouldMinify,
 		});
-		return new Response(`File not found: ${error.message}`, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+		return new Response('File not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
 	}
+}
+
+/**
+ * Resolve served Content-Type, honoring explicit stored metadata unless it is
+ * missing or a generic `application/octet-stream` when the extension is known.
+ * @param {R2Object} object
+ * @param {string} extension
+ * @returns {string}
+ */
+function resolvedContentType(object, extension) {
+	const stored = object.httpMetadata?.contentType;
+	const inferred = CONTENT_TYPES[extension];
+	if (stored && (stored !== 'application/octet-stream' || !inferred)) {
+		return stored;
+	}
+	return inferred || stored || 'application/octet-stream';
+}
+
+/**
+ * Apply shared security, caching, and disposition headers for direct R2 serves.
+ * @param {R2Object} object
+ * @param {string} key
+ * @param {Object} env
+ * @param {boolean} forceDownload
+ * @returns {Headers}
+ */
+function publicObjectHeaders(object, key, env, forceDownload) {
+	const extension = fileExtension(key);
+	const contentType = resolvedContentType(object, extension);
+	const headers = new Headers({
+		'Content-Type': contentType,
+		'X-Content-Type-Options': 'nosniff',
+		'Access-Control-Allow-Origin': '*',
+		'Access-Control-Expose-Headers': 'ETag, Content-Length, Content-Type',
+	});
+	applyPublicCacheHeaders(headers, object, key, liveEdgeMaxAge(env));
+
+	const mime = contentType.split(';')[0].trim().toLowerCase();
+	if (SANDBOXED_PUBLIC_TYPES.has(mime)) {
+		headers.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+	}
+
+	if (forceDownload) {
+		headers.set('Content-Disposition', attachmentDisposition(key));
+	} else if (PREVIEW_TYPES.has(extension)) {
+		headers.set('Content-Disposition', 'inline');
+	}
+
+	return headers;
 }
 
 /**
@@ -242,18 +394,35 @@ async function handleGitHubProxyRequest(request, env, ctx, proxy) {
  */
 async function handleDirectR2Request(request, env, ctx, url, path) {
 	const forceDownload = url.searchParams.get('download') === 'true';
-	const extensionHint = path.split('.').pop().toLowerCase();
 
 	if (isReservedKey(path)) {
 		return new Response('File not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
 	}
 
-	if (extensionHint === 'mp4') {
+	const extensionHint = fileExtension(path);
+
+	if (STREAMABLE_TYPES.has(extensionHint)) {
 		const found = await headR2Object(env.CDN_BUCKET, request, path);
 		if (!found.object) {
 			return objectNotFound(url, path);
 		}
-		return handleMp4Stream(request, found.object, env, ctx, found.key);
+		return handleMediaStream(request, found.object, env, ctx, found.key, { forceDownload });
+	}
+
+	// HEAD requests never open an R2 body stream or increment request analytics.
+	if (request.method === 'HEAD') {
+		const found = await headR2Object(env.CDN_BUCKET, request, path);
+		if (!found.object) {
+			return objectNotFound(url, path);
+		}
+		const { object, key } = found;
+		const headers = publicObjectHeaders(object, key, env, forceDownload);
+		const precond = preconditionResponse(request, object, headers);
+		if (precond) return precond;
+		if (Number.isFinite(object.size)) {
+			headers.set('Content-Length', String(object.size));
+		}
+		return new Response(null, { status: 200, headers });
 	}
 
 	const found = await getR2Object(env.CDN_BUCKET, request, path);
@@ -262,34 +431,32 @@ async function handleDirectR2Request(request, env, ctx, url, path) {
 	}
 
 	const { object, key } = found;
-	const extension = key.split('.').pop().toLowerCase();
-	const contentType = CONTENT_TYPES[extension] || object.httpMetadata?.contentType || 'application/octet-stream';
-
-	const headers = new Headers({
-		'Content-Type': contentType,
-		'Access-Control-Allow-Origin': '*',
-	});
-	applyPublicCacheHeaders(headers, object, key, liveEdgeMaxAge(env));
-
-	if (forceDownload) {
-		headers.set('Content-Disposition', `attachment; filename="${key.split('/').pop()}"`);
-	} else if (PREVIEW_TYPES.has(extension)) {
-		headers.set('Content-Disposition', 'inline');
-	}
+	const headers = publicObjectHeaders(object, key, env, forceDownload);
 
 	if (!hasR2Body(object)) {
-		return new Response(null, { status: failedOnlyIfStatus(request), headers });
+		const status = getPreconditionStatus(request, object) || failedOnlyIfStatus(request);
+		return new Response(null, { status, headers });
 	}
 
 	const notModified = notModifiedResponse(request, object.httpEtag, headers);
-	if (notModified) return notModified;
+	if (notModified) {
+		try {
+			await object.body?.cancel?.();
+		} catch {
+			// ignore
+		}
+		return notModified;
+	}
 
-	// Thumbnails and previews in the admin panel are same-origin fetches; a real
-	// embed on someone's site never is. Leaving them out keeps the clean-up view
-	// from treating a file as used because somebody looked at it in the panel.
+	if (Number.isFinite(object.size)) {
+		headers.set('Content-Length', String(object.size));
+	}
+
+	// Thumbnails and previews in the admin panel are same-origin fetches in dev;
+	// skipping them keeps the clean-up view from treating a file as used just
+	// because somebody looked at it in the panel.
 	if (request.headers.get('Sec-Fetch-Site') !== 'same-origin') {
-		// waitUntil, or the counter write is cancelled when the response finishes.
-		ctx.waitUntil(trackFileRequest(env.CDN_BUCKET, key));
+		recordServe(env, ctx, { key, status: 200, bytes: object.size, method: request.method, ranged: false, source: 'r2' });
 	}
 
 	return new Response(object.body, { headers });

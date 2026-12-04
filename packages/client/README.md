@@ -21,7 +21,7 @@ import { DxdCdnClient, DEFAULT_CDN_ORIGIN, joinKey } from '@dxd/cdn';
 
 const cdn = new DxdCdnClient({
   origin: DEFAULT_CDN_ORIGIN,
-  uploadPassword: process.env.DXD_CDN_UPLOAD_PASSWORD!,
+  token: process.env.DXD_CDN_TOKEN!,
 });
 
 await cdn.publishHashedAsset({
@@ -35,9 +35,9 @@ await cdn.publishHashedAsset({
 
 `publishVersioned` is the same idea with `v{n}.json` snapshots (Studio widgets).
 
-`uploadPassword` takes either a scoped app token or the operator
-`UPLOAD_PASSWORD`. Prefer a scoped token: it can only touch its own prefixes, so
-a leak or a bug in one app cannot reach another's files.
+`token` (or the backwards-compatible `uploadPassword` alias) takes either a scoped app token or the operator `UPLOAD_PASSWORD`. Prefer a scoped token: it can only touch its own prefixes, so a leak or a bug in one app cannot reach another's files.
+
+Other methods: `headObject(key)`, `getObjectMeta(key)`, `getObjectBody(key)`, `getObjectBytes(key)` (binary-safe `Uint8Array`), `listObjects()`, `listAllObjects()`, `deleteObject(key)`. Non-2xx responses throw `DxdCdnError` with `.status`, `.code`, and `.key`, and transient `429`/`5xx` responses are retried automatically with backoff.
 
 ## Managing an app's own files
 

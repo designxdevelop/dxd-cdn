@@ -1,9 +1,13 @@
 # Admin panel
 
-`https://cdn.designxdevelop.com/admin` is the one place to browse, upload,
+`https://cdn-admin.designxdevelop.com/admin` is the dedicated admin origin to browse, upload,
 replace, restore, purge and delete files, to see storage and traffic, to review
-who changed what, and to manage app tokens. It
-replaces the old `/browse` and `/upload` pages, which redirect to it.
+who changed what, and to manage app tokens. Hosting `/admin` on its own origin
+(`ADMIN_ORIGIN = "https://cdn-admin.designxdevelop.com"`) isolates Cloudflare
+Access cookies and `/admin/api/*` from uploaded public assets on
+`https://cdn.designxdevelop.com`. Visiting `/admin`, `/browse`, or `/upload` on
+the public hostname redirects here, and `/admin/api/*` is refused on the public
+hostname.
 
 ## What it does
 
@@ -155,15 +159,14 @@ sessions.
 
 ## Setup
 
-1. In Zero Trust, add a **self-hosted** Access application:
-   - Application domain: `cdn.designxdevelop.com`, path `admin`. Only this
-     path, never the whole hostname, or every public file would ask for a login.
+1. In Zero Trust, configure the **self-hosted** Access application (`DXD CDN admin`):
+   - Add domain `cdn-admin.designxdevelop.com` (the whole admin hostname — no public files are ever served there). Keeping it on the same Access application lets it reuse the existing `ACCESS_AUD`.
    - Policy: **Allow**, include *Emails ending in* `@designxdevelop.com` (or a
      list of emails).
 2. Copy the application's **Application Audience (AUD) tag** and your team
    domain (`<team>.cloudflareaccess.com`).
-3. Set `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` and `ADMIN_OWNERS` in `wrangler.toml`
-   and deploy.
+3. Set `ADMIN_ORIGIN`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` and `ADMIN_OWNERS` in
+   `wrangler.toml` and deploy.
 
 ## Local development
 

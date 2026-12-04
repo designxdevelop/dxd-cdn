@@ -2,7 +2,8 @@ import { SELF, env } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { resetAccessKeyCache } from '../services/access.js';
 
-const ORIGIN = 'https://cdn.designxdevelop.com';
+const PUBLIC_ORIGIN = 'https://cdn.designxdevelop.com';
+const ORIGIN = 'https://cdn-admin.designxdevelop.com';
 const TEAM = 'dxd-test.cloudflareaccess.com';
 const AUD = 'test-audience-tag';
 const OWNER = 'owner@example.com';
@@ -143,9 +144,51 @@ describe('who gets into /admin', () => {
 		expect((await admin('/admin', { token: '' })).status).toBe(401);
 	});
 
-	test('/admin/api/me reports who is signed in and whether they can delete', async () => {
-		expect(await (await admin('/admin/api/me')).json()).toEqual({ email: OWNER, canDelete: true });
-		expect(await (await admin('/admin/api/me', { claims: { email: TEAMMATE } })).json()).toEqual({ email: TEAMMATE, canDelete: false });
+	test('/admin/api/me reports who is signed in, whether they can delete, and the public origin', async () => {
+		expect(await (await admin('/admin/api/me')).json()).toEqual({
+			email: OWNER,
+			canDelete: true,
+			publicOrigin: PUBLIC_ORIGIN,
+		});
+		expect(await (await admin('/admin/api/me', { claims: { email: TEAMMATE } })).json()).toEqual({
+			email: TEAMMATE,
+			canDelete: false,
+			publicOrigin: PUBLIC_ORIGIN,
+		});
+	});
+
+	test('admin origin isolation: public assets never serve on cdn-admin, and admin APIs are refused on cdn', async () => {
+		await env.CDN_BUCKET.put('acme/site/prod/evil.html', '<script>alert(1)</script>', {
+			httpMetadata: { contentType: 'text/html' },
+		});
+
+		// Root of cdn-admin redirects to /admin
+		const root = await SELF.fetch(`${ORIGIN}/`, { redirect: 'manual' });
+		expect(root.status).toBe(302);
+		expect(root.headers.get('Location')).toBe('/admin');
+
+		// Public objects are 404 on the admin origin (never same-origin with Access cookies)
+		const assetOnAdmin = await SELF.fetch(`${ORIGIN}/acme/site/prod/evil.html`);
+		expect(assetOnAdmin.status).toBe(404);
+		expect(assetOnAdmin.headers.get('Content-Security-Policy')).toContain("default-src 'none'");
+
+		// Visiting /admin on the public asset origin redirects to the dedicated admin origin
+		const adminOnPublic = await SELF.fetch(`${PUBLIC_ORIGIN}/admin`, { redirect: 'manual' });
+		expect(adminOnPublic.status).toBe(302);
+		expect(adminOnPublic.headers.get('Location')).toBe(`${ORIGIN}/admin`);
+
+		// Admin API calls on the public asset origin are refused even with a valid Access JWT
+		const jwt = await assertion();
+		const apiOnPublic = await SELF.fetch(`${PUBLIC_ORIGIN}/admin/api/files`, {
+			headers: { 'Cf-Access-Jwt-Assertion': jwt },
+		});
+		expect(apiOnPublic.status).toBe(403);
+		expect(apiOnPublic.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+		// OPTIONS preflight on /admin/* never returns permissive CORS
+		const preflight = await SELF.fetch(`${ORIGIN}/admin/api/files`, { method: 'OPTIONS' });
+		expect(preflight.status).toBe(405);
+		expect(preflight.headers.get('Access-Control-Allow-Origin')).toBeNull();
 	});
 });
 
@@ -163,7 +206,7 @@ describe('admin files', () => {
 	test('upload stores the file, and will not silently replace one', async () => {
 		const first = await admin('/admin/api/objects?key=acme/site/prod/hero.txt', { method: 'PUT', body: 'one' });
 		expect(first.status).toBe(201);
-		expect((await first.json()).url).toBe(`${ORIGIN}/acme/site/prod/hero.txt`);
+		expect((await first.json()).url).toBe(`${PUBLIC_ORIGIN}/acme/site/prod/hero.txt`);
 
 		const clash = await admin('/admin/api/objects?key=acme/site/prod/hero.txt', { method: 'PUT', body: 'two' });
 		expect(clash.status).toBe(409);
@@ -258,7 +301,7 @@ describe('admin rename, move and preview', () => {
 
 		const response = await admin('/admin/api/move?from=acme/site/prod/old.css&to=acme/site/prod/css/new.css', { method: 'POST' });
 		expect(response.status).toBe(200);
-		expect((await response.json()).url).toBe(`${ORIGIN}/acme/site/prod/css/new.css`);
+		expect((await response.json()).url).toBe(`${PUBLIC_ORIGIN}/acme/site/prod/css/new.css`);
 
 		const moved = await env.CDN_BUCKET.get('acme/site/prod/css/new.css');
 		expect(await moved.text()).toBe('body{}');
@@ -392,7 +435,7 @@ describe('admin versions and activity', () => {
 		await put('acme/site/prod/a.txt', 'a');
 		await put('acme/site/prod/a.txt', 'aa', '&overwrite=true');
 		await admin('/admin/api/move?from=acme/site/prod/a.txt&to=acme/site/prod/b.txt', { method: 'POST' });
-		await SELF.fetch(`${ORIGIN}/api/objects?key=heard/x.js`, {
+		await SELF.fetch(`${PUBLIC_ORIGIN}/api/objects?key=heard/x.js`, {
 			method: 'PUT',
 			headers: { Authorization: `Bearer ${env.UPLOAD_PASSWORD}` },
 			body: 'x',
@@ -414,9 +457,9 @@ describe('admin versions and activity', () => {
 		const files = await (await admin('/admin/api/files')).json();
 		expect(files.objects.map((object) => object.key)).toEqual(['acme/site/prod/a.txt']);
 
-		const listed = await SELF.fetch(`${ORIGIN}/api/objects/list`, { headers: { Authorization: `Bearer ${env.UPLOAD_PASSWORD}` } });
+		const listed = await SELF.fetch(`${PUBLIC_ORIGIN}/api/objects/list`, { headers: { Authorization: `Bearer ${env.UPLOAD_PASSWORD}` } });
 		expect((await listed.json()).objects.map((object) => object.key)).toEqual(['acme/site/prod/a.txt']);
-		expect((await SELF.fetch(`${ORIGIN}/_cdn/activity/`)).status).not.toBe(200);
+		expect((await SELF.fetch(`${PUBLIC_ORIGIN}/_cdn/activity/`)).status).not.toBe(200);
 	});
 
 	test('the nightly clean-up expires old copies and old history only', async () => {
@@ -435,7 +478,7 @@ describe('admin app tokens', () => {
 	const create = (body, options = {}) =>
 		admin('/admin/api/tokens', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' }, ...options });
 	const asToken = (token, path, init = {}) =>
-		SELF.fetch(`${ORIGIN}${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) } });
+		SELF.fetch(`${PUBLIC_ORIGIN}${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) } });
 
 	test('an owner makes a token that works for its folder only, then revokes it', async () => {
 		const response = await create({ app: 'Heard', prefixes: ['/heard/'], ops: ['put', 'get'] });

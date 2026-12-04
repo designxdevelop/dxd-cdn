@@ -34,9 +34,16 @@ export const OBJECT_OPS = ['put', 'get', 'list', 'delete'];
 /** @type {Scope} */
 export const OPERATOR_SCOPE = Object.freeze({
 	app: 'operator',
-	prefixes: Object.freeze([ALL_PREFIXES]),
-	ops: Object.freeze([...OBJECT_OPS]),
+	prefixes: /** @type {string[]} */ (/** @type {unknown} */ (Object.freeze([ALL_PREFIXES]))),
+	ops: /** @type {string[]} */ (/** @type {unknown} */ (Object.freeze([...OBJECT_OPS]))),
 });
+
+/** Single-entry isolate caches invalidated automatically whenever the raw secret string changes. */
+let cachedOperatorPassword = '';
+let cachedOperatorDigest = '';
+let cachedAppTokensRaw = '';
+/** @type {Array<[string, Scope]>} */
+let cachedAppTokens = [];
 
 /**
  * @param {string} value
@@ -76,14 +83,34 @@ export function presentedToken(request) {
 }
 
 /**
+ * Normalize one configured scope prefix (strip leading slashes so `"/heard/"`
+ * matches `"heard/a.js"` just like `"heard/"`).
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+function normalizeScopePrefix(value) {
+	if (typeof value !== 'string') return null;
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	if (trimmed === ALL_PREFIXES) return ALL_PREFIXES;
+	const cleaned = trimmed.replace(/^\/+/, '').replace(/\\/g, '/');
+	return cleaned || null;
+}
+
+/**
  * @param {unknown} entry
  * @returns {Scope|null}
  */
 export function normalizeScope(entry) {
 	if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-	const app = typeof entry.app === 'string' && entry.app ? entry.app : null;
-	const prefixes = Array.isArray(entry.prefixes) ? entry.prefixes.filter((value) => typeof value === 'string' && value) : [];
-	const ops = Array.isArray(entry.ops) ? entry.ops.filter((value) => OBJECT_OPS.includes(value)) : [];
+	const record = /** @type {Record<string, unknown>} */ (entry);
+	const app = typeof record.app === 'string' && record.app ? record.app : null;
+	const prefixes = Array.isArray(record.prefixes)
+		? /** @type {string[]} */ (record.prefixes.map(normalizeScopePrefix).filter(Boolean))
+		: [];
+	const ops = Array.isArray(record.ops)
+		? /** @type {string[]} */ (record.ops.filter((value) => typeof value === 'string' && OBJECT_OPS.includes(value)))
+		: [];
 	if (!app || !prefixes.length || !ops.length) return null;
 	return { app, prefixes, ops };
 }
@@ -94,6 +121,8 @@ export function normalizeScope(entry) {
  */
 export function parseAppTokens(raw) {
 	if (!raw) return [];
+	if (raw === cachedAppTokensRaw) return cachedAppTokens;
+
 	let parsed;
 	try {
 		parsed = JSON.parse(raw);
@@ -105,6 +134,7 @@ export function parseAppTokens(raw) {
 		console.error('APP_TOKENS must be a JSON object keyed by sha256(token)');
 		return [];
 	}
+	/** @type {Array<[string, Scope]>} */
 	const entries = [];
 	for (const [digest, entry] of Object.entries(parsed)) {
 		const scope = normalizeScope(entry);
@@ -114,7 +144,22 @@ export function parseAppTokens(raw) {
 		}
 		entries.push([digest.toLowerCase(), scope]);
 	}
+	cachedAppTokensRaw = raw;
+	cachedAppTokens = entries;
 	return entries;
+}
+
+/**
+ * @param {string|undefined} password
+ * @returns {Promise<string|null>}
+ */
+async function operatorDigestFor(password) {
+	if (!password) return null;
+	if (password === cachedOperatorPassword && cachedOperatorDigest) return cachedOperatorDigest;
+	const digest = await sha256Hex(password);
+	cachedOperatorPassword = password;
+	cachedOperatorDigest = digest;
+	return digest;
 }
 
 /**
@@ -126,7 +171,7 @@ export function parseAppTokens(raw) {
 export async function scopeForToken(env, token) {
 	if (!token) return null;
 	// Independent digests: hash both at once instead of one after the other.
-	const [digest, operatorDigest] = await Promise.all([sha256Hex(token), env.UPLOAD_PASSWORD ? sha256Hex(env.UPLOAD_PASSWORD) : null]);
+	const [digest, operatorDigest] = await Promise.all([sha256Hex(token), operatorDigestFor(env.UPLOAD_PASSWORD)]);
 
 	if (operatorDigest && digestsMatch(digest, operatorDigest)) {
 		return OPERATOR_SCOPE;
@@ -138,12 +183,16 @@ export async function scopeForToken(env, token) {
 	}
 	if (match || !env.CDN_BUCKET) return match;
 
+	// Panel-made tokens always carry the `dxd_` prefix. Skipping R2 for other
+	// strings avoids an R2 read on every random or mistyped bearer token.
+	if (!token.startsWith('dxd_')) return null;
+
 	// Panel-made tokens. The digest is the object name, so this is one lookup.
 	try {
 		const stored = await env.CDN_BUCKET.get(`${TOKENS_KEY_PREFIX}${digest}.json`);
 		return stored ? normalizeScope(await stored.json()) : null;
 	} catch (error) {
-		console.error('Stored token lookup failed', { error: error.message });
+		console.error('Stored token lookup failed', { error: error instanceof Error ? error.message : String(error) });
 		return null;
 	}
 }
@@ -167,9 +216,11 @@ export async function resolveScope(request, _url, env) {
  */
 export function keyInPrefix(key, prefix) {
 	if (prefix === ALL_PREFIXES) return true;
-	if (!key || !prefix) return false;
-	if (key === prefix) return true;
-	return key.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`);
+	const cleanKey = String(key || '').replace(/^\/+/, '');
+	const cleanPrefix = String(prefix || '').replace(/^\/+/, '');
+	if (!cleanKey || !cleanPrefix) return false;
+	if (cleanKey === cleanPrefix) return true;
+	return cleanKey.startsWith(cleanPrefix.endsWith('/') ? cleanPrefix : `${cleanPrefix}/`);
 }
 
 /**

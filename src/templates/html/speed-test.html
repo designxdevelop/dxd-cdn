@@ -1,293 +1,311 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 	<head>
 		<meta charset="UTF-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<meta name="robots" content="noindex" />
 		<title>DXD CDN - Speed Test</title>
-		<script src="https://cdn.tailwindcss.com"></script>
+		<style nonce="{{NONCE}}">
+			:root {
+				color-scheme: light dark;
+				--bg: #f6f6f4;
+				--panel: #ffffff;
+				--line: #e3e2de;
+				--text: #1c1c1a;
+				--muted: #6b6a66;
+				--accent: #2f5bea;
+				--accent-text: #ffffff;
+				--danger: #c0392b;
+			}
+			@media (prefers-color-scheme: dark) {
+				:root {
+					--bg: #141413;
+					--panel: #1d1d1b;
+					--line: #32312e;
+					--text: #ecebe7;
+					--muted: #9a9993;
+					--accent: #7c9bff;
+					--accent-text: #10131f;
+					--danger: #ff7b6b;
+				}
+			}
+			* {
+				box-sizing: border-box;
+			}
+			body {
+				margin: 0;
+				background: var(--bg);
+				color: var(--text);
+				font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+			}
+			header {
+				background: var(--panel);
+				border-bottom: 1px solid var(--line);
+				padding: 16px 24px;
+			}
+			header h1 {
+				margin: 0 auto;
+				max-width: 760px;
+				font-size: 18px;
+			}
+			main {
+				max-width: 760px;
+				margin: 24px auto;
+				padding: 0 20px;
+				display: grid;
+				gap: 16px;
+			}
+			.card {
+				background: var(--panel);
+				border: 1px solid var(--line);
+				border-radius: 8px;
+				padding: 20px;
+				display: grid;
+				gap: 14px;
+			}
+			h2,
+			h3 {
+				margin: 0;
+				font-size: 16px;
+			}
+			label.field {
+				display: grid;
+				gap: 6px;
+				font-weight: 500;
+			}
+			input[type='text'],
+			select {
+				width: 100%;
+				padding: 8px 10px;
+				border: 1px solid var(--line);
+				border-radius: 6px;
+				background: var(--bg);
+				color: var(--text);
+				font: inherit;
+			}
+			button {
+				font: inherit;
+				padding: 10px 14px;
+				border-radius: 6px;
+				border: 1px solid var(--accent);
+				background: var(--accent);
+				color: var(--accent-text);
+				cursor: pointer;
+			}
+			button:disabled {
+				opacity: 0.6;
+				cursor: default;
+			}
+			dl {
+				display: grid;
+				grid-template-columns: repeat(2, minmax(0, 1fr));
+				gap: 10px 16px;
+				margin: 0;
+			}
+			dt {
+				color: var(--muted);
+				font-size: 12px;
+			}
+			dd {
+				margin: 2px 0 0;
+				font-variant-numeric: tabular-nums;
+			}
+			.summary {
+				display: grid;
+				gap: 4px;
+				text-align: center;
+			}
+			.error {
+				color: var(--danger);
+			}
+			a {
+				color: var(--accent);
+			}
+			[hidden] {
+				display: none !important;
+			}
+		</style>
 	</head>
-	<body class="bg-gray-50">
-		<div class="min-h-screen flex flex-col">
-			<header class="bg-white shadow">
-				<div class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8">
-					<h1 class="text-3xl font-bold text-gray-900">DXD CDN Speed Test</h1>
-				</div>
-			</header>
-			<main class="flex-grow">
-				<div class="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
-					<div class="px-4 py-6 sm:px-0">
-						<div class="bg-white shadow rounded-lg p-6">
-							<h2 class="text-xl font-semibold mb-4">Compare Load Times</h2>
-							<div class="space-y-4">
-								<div>
-									<label for="jsdelivr-url" class="block text-sm font-medium text-gray-700">JSDelivr URL</label>
-									<input
-										type="text"
-										id="jsdelivr-url"
-										class="mt-1 block w-full border border-gray-300 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500"
-										placeholder="https://cdn.jsdelivr.net/gh/user/repo@version/file"
-									/>
-								</div>
-								<div>
-									<label for="test-count" class="block text-sm font-medium text-gray-700">Number of Tests</label>
-									<select
-										id="test-count"
-										class="mt-1 block w-full border border-gray-300 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500"
-									>
-										<option value="3">3 tests</option>
-										<option value="5" selected>5 tests</option>
-										<option value="10">10 tests</option>
-									</select>
-								</div>
-								<button
-									id="run-test"
-									class="w-full inline-flex justify-center items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
-								>
-									Run Speed Test
-								</button>
-							</div>
-						</div>
+	<body>
+		<header>
+			<h1>DXD CDN Speed Test</h1>
+		</header>
+		<main>
+			<div class="card">
+				<h2>Compare Load Times</h2>
+				<label class="field">
+					JSDelivr URL
+					<input type="text" id="jsdelivr-url" placeholder="https://cdn.jsdelivr.net/gh/{{DEFAULT_GITHUB_OWNER}}/repo@version/file" />
+				</label>
+				<label class="field">
+					Number of Tests
+					<select id="test-count">
+						<option value="3">3 tests</option>
+						<option value="5" selected>5 tests</option>
+						<option value="10">10 tests</option>
+					</select>
+				</label>
+				<button id="run-test">Run Speed Test</button>
+				<div id="error" class="error" role="status"></div>
+			</div>
 
-						<div id="results" class="mt-8 hidden">
-							<div class="bg-white shadow rounded-lg divide-y divide-gray-200">
-								<div class="p-6">
-									<h3 class="text-lg font-medium text-gray-900">JSDelivr Results</h3>
-									<dl class="mt-4 grid grid-cols-2 gap-4">
-										<div>
-											<dt class="text-sm font-medium text-gray-500">DNS Lookup</dt>
-											<dd id="jsdelivr-dns" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div>
-											<dt class="text-sm font-medium text-gray-500">Connection</dt>
-											<dd id="jsdelivr-connect" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div>
-											<dt class="text-sm font-medium text-gray-500">TTFB</dt>
-											<dd id="jsdelivr-ttfb" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div>
-											<dt class="text-sm font-medium text-gray-500">Download</dt>
-											<dd id="jsdelivr-download" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div class="col-span-2">
-											<dt class="text-sm font-medium text-gray-500">Total Time</dt>
-											<dd id="jsdelivr-total" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-									</dl>
-								</div>
-								<div class="p-6">
-									<h3 class="text-lg font-medium text-gray-900">DXD CDN Results</h3>
-									<dl class="mt-4 grid grid-cols-2 gap-4">
-										<div>
-											<dt class="text-sm font-medium text-gray-500">DNS Lookup</dt>
-											<dd id="dxd-dns" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div>
-											<dt class="text-sm font-medium text-gray-500">Connection</dt>
-											<dd id="dxd-connect" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div>
-											<dt class="text-sm font-medium text-gray-500">TTFB</dt>
-											<dd id="dxd-ttfb" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div>
-											<dt class="text-sm font-medium text-gray-500">Download</dt>
-											<dd id="dxd-download" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-										<div class="col-span-2">
-											<dt class="text-sm font-medium text-gray-500">Total Time</dt>
-											<dd id="dxd-total" class="mt-1 text-sm text-gray-900">-</dd>
-										</div>
-									</dl>
-								</div>
-							</div>
-							<div id="summary" class="mt-4 text-center"></div>
-						</div>
+			<div id="results" class="card" hidden>
+				<h3>JSDelivr Results</h3>
+				<dl>
+					<div><dt>DNS Lookup</dt><dd id="jsdelivr-dns">-</dd></div>
+					<div><dt>Connection</dt><dd id="jsdelivr-connect">-</dd></div>
+					<div><dt>TTFB</dt><dd id="jsdelivr-ttfb">-</dd></div>
+					<div><dt>Download</dt><dd id="jsdelivr-download">-</dd></div>
+					<div><dt>Total Time</dt><dd id="jsdelivr-total">-</dd></div>
+				</dl>
+				<h3>DXD CDN Results</h3>
+				<dl>
+					<div><dt>DNS Lookup</dt><dd id="dxd-dns">-</dd></div>
+					<div><dt>Connection</dt><dd id="dxd-connect">-</dd></div>
+					<div><dt>TTFB</dt><dd id="dxd-ttfb">-</dd></div>
+					<div><dt>Download</dt><dd id="dxd-download">-</dd></div>
+					<div><dt>Total Time</dt><dd id="dxd-total">-</dd></div>
+				</dl>
+				<div id="summary" class="summary"></div>
+			</div>
 
-						<div class="mt-8">
-							<a href="/" class="text-indigo-600 hover:text-indigo-500">← Back to Converter</a>
-						</div>
-					</div>
-				</div>
-			</main>
-			<footer class="bg-white border-t border-gray-200">
-				<div class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8">
-					<p class="text-center text-gray-500 text-sm">DXD CDN - A custom CDN implementation for serving files from GitHub repositories</p>
-				</div>
-			</footer>
-		</div>
-		<script>
+			<div>
+				<a href="/convert">← Back to Converter</a>
+			</div>
+		</main>
+		<script nonce="{{NONCE}}">
+			'use strict';
+			const $ = (id) => document.getElementById(id);
+
 			async function measureTiming(url) {
 				const start = performance.now();
-				const response = await fetch(url);
+				const response = await fetch(url, { cache: 'no-store' });
+				await response.arrayBuffer();
 				const end = performance.now();
 
-				// Get timing data
 				const entry = performance.getEntriesByName(url).pop();
 				const timing = {
-					dns: Math.round(entry.domainLookupEnd - entry.domainLookupStart),
-					connect: Math.round(entry.connectEnd - entry.connectStart),
-					ttfb: Math.round(entry.responseStart - entry.requestStart),
-					download: Math.round(entry.responseEnd - entry.responseStart),
+					dns: entry ? Math.round(entry.domainLookupEnd - entry.domainLookupStart) : 0,
+					connect: entry ? Math.round(entry.connectEnd - entry.connectStart) : 0,
+					ttfb: entry ? Math.round(entry.responseStart - entry.requestStart) : 0,
+					download: entry ? Math.round(entry.responseEnd - entry.responseStart) : 0,
 					total: Math.round(end - start),
 					server: response.headers.get('server') || 'Unknown',
 					cache: response.headers.get('cf-cache-status') || 'Unknown',
 					size: response.headers.get('content-length') || 'Unknown',
 				};
-
-				// Clear the entry
 				performance.clearResourceTimings();
-
 				return timing;
 			}
 
 			function formatTime(ms) {
-				return `${ms}ms`;
+				return Math.round(ms) + 'ms';
 			}
 
 			function updateResults(cdn, timing) {
-				document.getElementById(`${cdn}-dns`).textContent = formatTime(timing.dns);
-				document.getElementById(`${cdn}-connect`).textContent = formatTime(timing.connect);
-				document.getElementById(`${cdn}-ttfb`).textContent = formatTime(timing.ttfb);
-				document.getElementById(`${cdn}-download`).textContent = formatTime(timing.download);
-				document.getElementById(`${cdn}-total`).textContent = formatTime(timing.total);
+				$(cdn + '-dns').textContent = formatTime(timing.dns);
+				$(cdn + '-connect').textContent = formatTime(timing.connect);
+				$(cdn + '-ttfb').textContent = formatTime(timing.ttfb);
+				$(cdn + '-download').textContent = formatTime(timing.download);
+				$(cdn + '-total').textContent = formatTime(timing.total);
+			}
+
+			function addTiming(total, timing) {
+				for (const key of ['dns', 'connect', 'ttfb', 'download', 'total']) {
+					total[key] += timing[key];
+				}
+			}
+
+			function line(text, bold = false) {
+				const p = document.createElement('p');
+				p.style.margin = '2px 0';
+				if (bold) p.style.fontWeight = '600';
+				p.textContent = text;
+				return p;
 			}
 
 			async function runTest() {
-				const jsdelivrUrl = document.getElementById('jsdelivr-url').value;
+				const jsdelivrUrl = $('jsdelivr-url').value.trim();
+				$('error').textContent = '';
 				if (!jsdelivrUrl) {
-					alert('Please enter a JSDelivr URL');
+					$('error').textContent = 'Please enter a JSDelivr URL.';
 					return;
 				}
 
-				// Convert to DXD CDN URL
-				const match = jsdelivrUrl.match(/cdn\.jsdelivr\.net\/gh\/{{DEFAULT_GITHUB_OWNER}}\/([^\/]+)@([^\/]+)\/(.+)/);
+				const match = jsdelivrUrl.match(/cdn\.jsdelivr\.net\/gh\/{{DEFAULT_GITHUB_OWNER}}\/([^/]+)@([^/]+)\/(.+)/);
 				if (!match) {
-					alert('Invalid JSDelivr URL format');
+					$('error').textContent = 'Invalid JSDelivr URL format for {{DEFAULT_GITHUB_OWNER}}.';
 					return;
 				}
 
 				const [, repo, version, path] = match;
-				const dxdUrl = `https://cdn.designxdevelop.com/${repo}/${version}/${path}`;
+				const dxdUrl = location.origin + '/gh/' + repo + '/' + version + '/' + path;
 
-				document.getElementById('results').classList.remove('hidden');
-				document.getElementById('run-test').disabled = true;
-				document.getElementById('run-test').textContent = 'Running Tests...';
+				$('results').hidden = false;
+				const button = $('run-test');
+				button.disabled = true;
+				button.textContent = 'Running Tests...';
 
-				const testCount = parseInt(document.getElementById('test-count').value) || 5;
-				let jsdelivrTotal = { dns: 0, connect: 0, ttfb: 0, download: 0, total: 0 };
-				let dxdTotal = { dns: 0, connect: 0, ttfb: 0, download: 0, total: 0 };
-				let jsdelivrServer, dxdServer, jsdelivrCache, dxdCache, jsdelivrSize, dxdSize;
+				try {
+					const testCount = parseInt($('test-count').value, 10) || 5;
+					const jsdelivrTotal = { dns: 0, connect: 0, ttfb: 0, download: 0, total: 0 };
+					const dxdTotal = { dns: 0, connect: 0, ttfb: 0, download: 0, total: 0 };
 
-				// Clear browser DNS and connection cache
-				await clearBrowserCache();
+					const warmupJsdelivr = await measureTiming(jsdelivrUrl);
+					const warmupDxd = await measureTiming(dxdUrl);
 
-				// Warm up both CDNs and wait longer to ensure caches are primed
-				console.log('Warming up CDNs...');
-				const warmupJsdelivr = await measureTiming(jsdelivrUrl);
-				await new Promise((resolve) => setTimeout(resolve, 2000));
-				const warmupDxd = await measureTiming(dxdUrl);
-				await new Promise((resolve) => setTimeout(resolve, 2000));
+					let jsdelivrMeta = warmupJsdelivr;
+					let dxdMeta = warmupDxd;
 
-				// Store initial cache and size information
-				jsdelivrCache = warmupJsdelivr.cache;
-				dxdCache = warmupDxd.cache;
-				jsdelivrSize = warmupJsdelivr.size;
-				dxdSize = warmupDxd.size;
+					for (let i = 0; i < testCount; i++) {
+						await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 1000));
+						const [jsTiming, dxdTiming] =
+							i % 2 === 0
+								? [await measureTiming(jsdelivrUrl), await measureTiming(dxdUrl)]
+								: (() => [null, null])();
 
-				// Run the actual tests with delays between each test
-				for (let i = 0; i < testCount; i++) {
-					// Add a random delay between tests (2-4 seconds)
-					const delay = 2000 + Math.random() * 2000;
-					await new Promise((resolve) => setTimeout(resolve, delay));
+						let j = jsTiming;
+						let d = dxdTiming;
+						if (i % 2 !== 0) {
+							d = await measureTiming(dxdUrl);
+							j = await measureTiming(jsdelivrUrl);
+						}
 
-					// Alternate between CDNs to be fair
-					const [timing1, timing2] =
-						i % 2 === 0
-							? [await measureTiming(jsdelivrUrl), await measureTiming(dxdUrl)]
-							: [await measureTiming(dxdUrl), await measureTiming(jsdelivrUrl)];
-
-					// Sum up results for the correct CDN
-					if (i % 2 === 0) {
-						addTiming(jsdelivrTotal, timing1);
-						addTiming(dxdTotal, timing2);
-					} else {
-						addTiming(dxdTotal, timing1);
-						addTiming(jsdelivrTotal, timing2);
+						addTiming(jsdelivrTotal, j);
+						addTiming(dxdTotal, d);
+						jsdelivrMeta = j;
+						dxdMeta = d;
+						button.textContent = 'Running Tests... ' + Math.round(((i + 1) / testCount) * 100) + '%';
 					}
 
-					// Store server locations
-					jsdelivrServer = timing1.server;
-					dxdServer = timing2.server;
-
-					// Update progress
-					document.getElementById('run-test').textContent = `Running Tests... ${Math.round(((i + 1) / testCount) * 100)}%`;
-				}
-
-				// Calculate averages
-				Object.keys(jsdelivrTotal).forEach((key) => {
-					if (key !== 'server') {
+					for (const key of ['dns', 'connect', 'ttfb', 'download', 'total']) {
 						jsdelivrTotal[key] /= testCount;
 						dxdTotal[key] /= testCount;
 					}
-				});
 
-				// Set the final results
-				jsdelivrTotal.server = jsdelivrServer;
-				jsdelivrTotal.cache = jsdelivrCache;
-				jsdelivrTotal.size = jsdelivrSize;
-				dxdTotal.server = dxdServer;
-				dxdTotal.cache = dxdCache;
-				dxdTotal.size = dxdSize;
+					updateResults('jsdelivr', jsdelivrTotal);
+					updateResults('dxd', dxdTotal);
 
-				// Update results display
-				updateResults('jsdelivr', jsdelivrTotal);
-				updateResults('dxd', dxdTotal);
+					const diff = jsdelivrTotal.total - dxdTotal.total;
+					const winner = diff > 0 ? 'DXD CDN' : 'JSDelivr';
+					const pct = jsdelivrTotal.total > 0 ? Math.abs((diff / jsdelivrTotal.total) * 100).toFixed(1) : '0.0';
 
-				// Show summary with more detailed information
-				const diff = jsdelivrTotal.total - dxdTotal.total;
-				const winner = diff > 0 ? 'DXD CDN' : 'JSDelivr';
-				const percentage = Math.abs((diff / jsdelivrTotal.total) * 100);
-
-				const summary = document.getElementById('summary');
-				summary.innerHTML = `
-                <p class="text-lg font-semibold">🏆 ${winner} was faster!</p>
-                <p class="text-sm text-gray-600">Average difference: ${formatTime(Math.abs(diff))} (${percentage.toFixed(1)}%)</p>
-                <p class="text-sm text-gray-600 mt-2">Cache Status: JSDelivr (${jsdelivrCache}) | DXD (${dxdCache})</p>
-                <p class="text-sm text-gray-600">Server Location: JSDelivr (${jsdelivrServer}) | DXD (${dxdServer})</p>
-                <p class="text-sm text-gray-600">File Size: JSDelivr (${jsdelivrSize}) | DXD (${dxdSize})</p>
-            `;
-
-				document.getElementById('run-test').disabled = false;
-				document.getElementById('run-test').textContent = 'Run Speed Test';
-			}
-
-			// Helper function to add timing results
-			function addTiming(total, timing) {
-				Object.keys(total).forEach((key) => {
-					if (key !== 'server' && key !== 'cache' && key !== 'size') {
-						total[key] += timing[key];
-					}
-				});
-			}
-
-			// Helper function to clear browser cache
-			async function clearBrowserCache() {
-				if (window.caches) {
-					try {
-						const keys = await window.caches.keys();
-						await Promise.all(keys.map((key) => window.caches.delete(key)));
-					} catch (e) {
-						console.warn('Failed to clear browser cache:', e);
-					}
+					$('summary').replaceChildren(
+						line(winner + ' was faster!', true),
+						line('Average difference: ' + formatTime(Math.abs(diff)) + ' (' + pct + '%)'),
+						line('Cache Status: JSDelivr (' + jsdelivrMeta.cache + ') | DXD (' + dxdMeta.cache + ')'),
+						line('Server: JSDelivr (' + jsdelivrMeta.server + ') | DXD (' + dxdMeta.server + ')'),
+						line('Size: JSDelivr (' + jsdelivrMeta.size + ') | DXD (' + dxdMeta.size + ')'),
+					);
+				} catch {
+					$('error').textContent = 'Speed test failed. Check that both URLs are reachable.';
+				} finally {
+					button.disabled = false;
+					button.textContent = 'Run Speed Test';
 				}
-				// Clear performance data
-				performance.clearResourceTimings();
-				// Clear DNS cache by adding a timestamp to the URL
-				return new Promise((resolve) => setTimeout(resolve, 1000));
 			}
 
-			document.getElementById('run-test').addEventListener('click', runTest);
+			$('run-test').addEventListener('click', runTest);
 		</script>
 	</body>
 </html>

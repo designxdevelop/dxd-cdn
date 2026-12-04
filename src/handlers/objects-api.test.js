@@ -298,6 +298,55 @@ describe('GET /api/objects/list', () => {
 	test('an unknown token is 401', async () => {
 		expect((await list('nope')).status).toBe(401);
 	});
+
+	test('a token with a no-slash prefix never sees sibling-prefix keys when listing', async () => {
+		const NO_SLASH_TOKEN = 'no-slash-token';
+		const EXACT_KEY_TOKEN = 'exact-key-token';
+		env.APP_TOKENS = JSON.stringify({
+			...JSON.parse(env.APP_TOKENS),
+			[await sha256Hex(NO_SLASH_TOKEN)]: { app: 'heard', prefixes: ['heard'], ops: ['list'] },
+			[await sha256Hex(EXACT_KEY_TOKEN)]: { app: 'single', prefixes: ['heard/hp/prod/a.js'], ops: ['list'] },
+		});
+		await putObject(OPERATOR, 'heard-staging/secret.js', 'secret');
+		await putObject(OPERATOR, 'heard/hp/prod/a.js.map', 'sourcemap');
+
+		const siblingPage = await (await list(NO_SLASH_TOKEN, '?prefix=heard')).json();
+		expect(siblingPage.objects.map((o) => o.key)).not.toContain('heard-staging/secret.js');
+		expect(siblingPage.objects.every((o) => o.key.startsWith('heard/'))).toBe(true);
+
+		const exactPage = await (await list(EXACT_KEY_TOKEN, '?prefix=heard/hp/prod/a.js')).json();
+		expect(exactPage.objects.map((o) => o.key)).toEqual(['heard/hp/prod/a.js']);
+	});
+
+	test('an existing immutable object cannot be overwritten even by a mutable PUT', async () => {
+		const snap = await SELF.fetch('https://cdn.designxdevelop.com/api/objects', {
+			method: 'PUT',
+			headers: {
+				Authorization: `Bearer ${OPERATOR}`,
+				'X-DXD-Object-Key': 'heard/hp/prod/app.abc123.js',
+				'X-DXD-Cache-Control': 'public, max-age=31536000, immutable',
+			},
+			body: 'original-immutable',
+		});
+		expect(snap.status).toBe(201);
+		const snapJson = await snap.json();
+		expect(snapJson.sha256).toMatch(/^[0-9a-f]{64}$/);
+
+		// Attempt to overwrite with default mutable Cache-Control
+		const overwriteAttempt = await putObject(OPERATOR, 'heard/hp/prod/app.abc123.js', 'tampered');
+		expect(overwriteAttempt.status).toBe(409);
+		expect(await (await env.CDN_BUCKET.get('heard/hp/prod/app.abc123.js')).text()).toBe('original-immutable');
+
+		// HEAD and meta both expose sha256
+		const headRes = await SELF.fetch('https://cdn.designxdevelop.com/api/objects?key=heard/hp/prod/app.abc123.js', {
+			method: 'HEAD',
+			headers: { Authorization: `Bearer ${OPERATOR}` },
+		});
+		expect(headRes.headers.get('X-DXD-SHA256')).toBe(snapJson.sha256);
+
+		const metaRes = await getMeta(OPERATOR, 'heard/hp/prod/app.abc123.js');
+		expect((await metaRes.json()).sha256).toBe(snapJson.sha256);
+	});
 });
 
 describe('public GET is unaffected by token scopes', () => {

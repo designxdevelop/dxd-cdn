@@ -1,11 +1,14 @@
 /**
- * API route handlers for DXD CDN
+ * Legacy operator-only API route handlers for DXD CDN
+ * Kept backwards-compatible and hardened; new integrations should prefer `/api/objects`.
  */
 
-import { jsonApiHeaders } from '../utils/cors.js';
-import { objectErrorMessage, objectErrorStatus, removeObject } from '../services/objects.js';
+import { fileExtension } from '../config/constants.js';
+import { getCombinedFileStats } from '../services/analytics.js';
+import { normalizeObjectKey, objectErrorMessage, objectErrorStatus, removeObject } from '../services/objects.js';
 import { OPERATOR_SCOPE, resolveScope } from '../services/scopes.js';
-import { getFilesList, getFileStats } from '../utils/files.js';
+import { jsonApiHeaders } from '../utils/cors.js';
+import { getFilesList } from '../utils/files.js';
 
 /**
  * Operator routes take `Authorization: Bearer <UPLOAD_PASSWORD>` and nothing
@@ -27,10 +30,6 @@ async function requireOperator(request, url, env) {
 
 /**
  * Handle GET /api/files - List files with search/filter
- *
- * Operator view of the whole bucket (or one `prefix`). Walks R2's cursor up to a
- * page cap and reports `truncated` when it stops, so a listing is never quietly
- * short. Apps should use the paginated `GET /api/objects/list` instead.
  * @param {Request} request - Incoming request
  * @param {URL} url - Parsed URL
  * @param {Object} env - Environment bindings
@@ -79,15 +78,22 @@ export async function handleFileStatsApi(request, url, env) {
 		const authError = await requireOperator(request, url, env);
 		if (authError) return authError;
 
-		const filepath = url.searchParams.get('file');
-		if (!filepath) {
+		const raw = url.searchParams.get('file');
+		if (!raw) {
 			return new Response(JSON.stringify({ error: 'File parameter required' }), {
 				status: 400,
 				headers: jsonApiHeaders(),
 			});
 		}
+		const key = normalizeObjectKey(raw);
+		if (!key) {
+			return new Response(JSON.stringify({ error: 'Invalid or missing key' }), {
+				status: 400,
+				headers: jsonApiHeaders(),
+			});
+		}
 
-		const stats = await getFileStats(env.CDN_BUCKET, filepath);
+		const stats = await getCombinedFileStats(env, key);
 
 		return new Response(JSON.stringify(stats), {
 			headers: jsonApiHeaders(),
@@ -113,16 +119,23 @@ export async function handleFileContentApi(request, url, env) {
 		const authError = await requireOperator(request, url, env);
 		if (authError) return authError;
 
-		const filename = url.searchParams.get('file');
-		if (!filename) {
+		const raw = url.searchParams.get('file');
+		if (!raw) {
 			return new Response(JSON.stringify({ error: 'File parameter required' }), {
+				status: 400,
+				headers: jsonApiHeaders(),
+			});
+		}
+		const filename = normalizeObjectKey(raw);
+		if (!filename) {
+			return new Response(JSON.stringify({ error: 'Invalid or missing key' }), {
 				status: 400,
 				headers: jsonApiHeaders(),
 			});
 		}
 
 		// Only allow HTML files for content fetching
-		const extension = filename.split('.').pop().toLowerCase();
+		const extension = fileExtension(filename);
 		if (extension !== 'html' && extension !== 'htm') {
 			return new Response(JSON.stringify({ error: 'Only HTML files are supported' }), {
 				status: 400,

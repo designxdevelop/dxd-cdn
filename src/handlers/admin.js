@@ -12,15 +12,16 @@ import {
 	IMMUTABLE_CACHE_CONTROL,
 	LEGACY_ANALYTICS_KEY_PREFIX,
 	MUTABLE_CACHE_CONTROL,
-	RESERVED_KEY_PREFIXES,
 } from '../config/constants.js';
 import { verifyAccess } from '../services/access.js';
+import { getCombinedFileStats } from '../services/analytics.js';
 import { listActivity, listVersions, recordActivity } from '../services/history.js';
 import {
 	moveObject,
 	normalizeObjectKey,
 	objectErrorMessage,
 	objectErrorStatus,
+	publicOrigin,
 	removeObject,
 	restoreVersion,
 	storeObject,
@@ -29,8 +30,9 @@ import { ALL_PREFIXES, OBJECT_OPS } from '../services/scopes.js';
 import { listTokens, mintToken, revokeToken } from '../services/tokens.js';
 import { loadTraffic, requestedPaths } from '../services/traffic.js';
 import adminHtml from '../templates/html/admin.html';
-import { MAX_LIST_PAGES, getFileStats } from '../utils/files.js';
+import { MAX_LIST_PAGES } from '../utils/files.js';
 import { purgeObjectKey } from '../utils/purge.js';
+import { listNonReservedObjects } from '../utils/r2.js';
 
 /** Sent by the page on every write; a cross-site form cannot set it. */
 const CSRF_HEADER = 'X-DXD-Admin';
@@ -49,6 +51,16 @@ const SECURITY_HEADERS = {
 	'Cross-Origin-Opener-Policy': 'same-origin',
 };
 
+/** @param {string} text */
+function escapeHtml(text) {
+	return String(text)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
 function json(body, status = 200) {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -57,7 +69,7 @@ function json(body, status = 200) {
 }
 
 function messagePage(status, title, detail) {
-	const html = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DXD CDN Admin</title><body><h1>${title}</h1><p>${detail}</p></body></html>`;
+	const html = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DXD CDN Admin</title><body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></body></html>`;
 	return new Response(html, {
 		status,
 		headers: {
@@ -80,31 +92,49 @@ const DENIED = {
 function denied(result, wantsJson) {
 	const [title, detail] = DENIED[result.reason] || [
 		'Sign-in required',
-		'This page is only reachable through Cloudflare Access. Open it at the CDN address and sign in.',
+		'This page is only reachable through Cloudflare Access. Open it at the CDN admin address and sign in.',
 	];
 	if (wantsJson) return json({ error: title }, result.status);
 	return messagePage(result.status, title, detail);
 }
 
 /**
+ * Origin where public CDN assets are served. In development (local `wrangler dev`),
+ * assets live on the same origin as `/admin`; in production they live on `PUBLIC_ORIGIN`
+ * (`https://cdn.designxdevelop.com`), separated from `cdn-admin.designxdevelop.com`.
+ * @param {Object} env
+ * @param {URL} url
+ * @returns {string}
+ */
+function assetOriginFor(env, url) {
+	if (env?.ENVIRONMENT === 'development') return url.origin;
+	return publicOrigin(env);
+}
+
+/**
  * The page. A fresh nonce per response is the only thing allowed to run script
  * or apply styles, so an object name or anything else rendered into the page
  * cannot become code.
+ * @param {Object} env
+ * @param {URL} url
  */
-function page() {
+function page(env, url) {
 	const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+	const assetOrigin = assetOriginFor(env, url);
+	const mediaSources = assetOrigin === url.origin ? "'self'" : `'self' ${assetOrigin}`;
 	const csp = [
 		"default-src 'none'",
 		`script-src 'nonce-${nonce}'`,
 		`style-src 'nonce-${nonce}'`,
-		"img-src 'self'",
-		"media-src 'self'",
+		`img-src ${mediaSources}`,
+		`media-src ${mediaSources}`,
 		"connect-src 'self'",
 		"base-uri 'none'",
 		"form-action 'none'",
 		"frame-ancestors 'none'",
 	].join('; ');
-	return new Response(adminHtml.replace(/{{NONCE}}/g, nonce), {
+	const html = adminHtml.replace(/{{NONCE}}/g, nonce).replace(/{{PUBLIC_ORIGIN}}/g, escapeHtml(assetOrigin));
+	return new Response(html, {
 		headers: { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': csp, ...SECURITY_HEADERS },
 	});
 }
@@ -123,32 +153,26 @@ function objectFail(result) {
 	return json({ error: objectErrorMessage(result.code), code: result.code, key: result.key }, objectErrorStatus(result.code));
 }
 
-/** Every uploaded object with the fields the panel shows. Filtering happens in the page. */
-async function listFiles(env) {
-	const objects = [];
-	let cursor;
-	let truncated = true;
-
-	for (let pageNumber = 0; pageNumber < MAX_LIST_PAGES; pageNumber++) {
-		const result = await env.CDN_BUCKET.list({ cursor, limit: 1000, include: ['httpMetadata'] });
-		for (const object of result.objects) {
-			if (RESERVED_KEY_PREFIXES.some((reserved) => object.key.startsWith(reserved))) continue;
-			objects.push({
-				key: object.key,
-				size: object.size,
-				uploaded: object.uploaded instanceof Date ? object.uploaded.toISOString() : object.uploaded,
-				type: object.httpMetadata?.contentType || null,
-				cache: object.httpMetadata?.cacheControl || null,
-			});
-		}
-		if (!result.truncated) {
-			truncated = false;
-			break;
-		}
-		cursor = result.cursor;
-	}
-
-	return { objects, truncated };
+/**
+ * Every uploaded object (or a subtree via optional `?prefix=`) with the fields
+ * the panel shows. Jumps past `_cdn/` and `analytics/` in O(1) so large history
+ * tables never crowd out user files.
+ */
+async function listFiles(env, url) {
+	const prefix = (url.searchParams.get('prefix') || '').replace(/^\/+/, '');
+	const listed = await listNonReservedObjects(env.CDN_BUCKET, {
+		prefix,
+		maxPages: MAX_LIST_PAGES,
+		include: ['httpMetadata'],
+	});
+	const objects = listed.objects.map((object) => ({
+		key: object.key,
+		size: object.size,
+		uploaded: object.uploaded instanceof Date ? object.uploaded.toISOString() : object.uploaded,
+		type: object.httpMetadata?.contentType || null,
+		cache: object.httpMetadata?.cacheControl || null,
+	}));
+	return { objects, truncated: listed.truncated };
 }
 
 /** One page of request counters under a key prefix, for the Usage tab. */
@@ -164,7 +188,9 @@ async function listUsage(env, url) {
 		listed.objects.map(async (entry) => {
 			const key = entry.key.slice(ANALYTICS_KEY_PREFIX.length).replace(/\.json$/, '');
 			try {
-				const stats = JSON.parse(await (await env.CDN_BUCKET.get(entry.key)).text());
+				const obj = await env.CDN_BUCKET.get(entry.key);
+				if (!obj) return { key, requestCount: 0, firstServed: null, lastServed: null };
+				const stats = JSON.parse(await obj.text());
 				return {
 					key,
 					requestCount: Number(stats.requestCount) || 0,
@@ -186,6 +212,7 @@ async function listUsage(env, url) {
  * time is the last-served time and one listing answers for the whole bucket.
  */
 async function lastServed(env) {
+	/** @type {Record<string, string>} */
 	const served = {};
 	let truncated = false;
 	for (const prefix of [LEGACY_ANALYTICS_KEY_PREFIX, ANALYTICS_KEY_PREFIX]) {
@@ -269,9 +296,12 @@ async function upload(request, env, url, identity) {
 		contentType: request.headers.get('Content-Type') || undefined,
 		cacheControl: policy,
 		overwrite: url.searchParams.get('overwrite') === 'true',
-		origin: url.origin,
+		origin: assetOriginFor(env, url),
 	});
-	if (!result.ok) return objectFail(result);
+	if (!result.ok) {
+		await request.body?.cancel?.().catch(() => {});
+		return objectFail(result);
+	}
 	return json(result, 201);
 }
 
@@ -290,7 +320,7 @@ export async function handleAdmin(request, env, url) {
 	if (!isApi) {
 		if (url.pathname !== '/admin' && url.pathname !== '/admin/') return messagePage(404, 'Not found', 'There is no admin page here.');
 		if (request.method !== 'GET' && request.method !== 'HEAD') return messagePage(405, 'Method not allowed', '');
-		return page();
+		return page(env, url);
 	}
 
 	const route = url.pathname.slice('/admin/api/'.length);
@@ -302,18 +332,20 @@ export async function handleAdmin(request, env, url) {
 		return json({ error: 'Cross-site request refused' }, 403);
 	}
 
+	const assetOrigin = assetOriginFor(env, url);
+
 	if (route === 'me' && request.method === 'GET') {
-		return json({ email: identity.email, canDelete: identity.owner });
+		return json({ email: identity.email, canDelete: identity.owner, publicOrigin: assetOrigin });
 	}
 
 	if (route === 'files' && request.method === 'GET') {
-		return json(await listFiles(env));
+		return json(await listFiles(env, url));
 	}
 
 	if (route === 'stats' && request.method === 'GET') {
 		const key = normalizeObjectKey(url.searchParams.get('key') || '');
 		if (!key) return json({ error: 'Invalid or missing key' }, 400);
-		return json(await getFileStats(env.CDN_BUCKET, key));
+		return json(await getCombinedFileStats(env, key));
 	}
 
 	if (route === 'preview' && request.method === 'GET') {
@@ -327,7 +359,7 @@ export async function handleAdmin(request, env, url) {
 			scopeFor(identity),
 			url.searchParams.get('from') || '',
 			url.searchParams.get('to') || '',
-			url.origin,
+			assetOrigin,
 		);
 		if (!result.ok) return objectFail(result);
 		return json(result);
@@ -345,7 +377,7 @@ export async function handleAdmin(request, env, url) {
 			scopeFor(identity),
 			url.searchParams.get('key') || '',
 			url.searchParams.get('version') || '',
-			url.origin,
+			assetOrigin,
 		);
 		if (!result.ok) return objectFail(result);
 		return json(result);
@@ -387,7 +419,9 @@ export async function handleAdmin(request, env, url) {
 		const key = normalizeObjectKey(url.searchParams.get('key') || '');
 		if (!key) return json({ error: 'Invalid or missing key' }, 400);
 		const outcome = await purgeObjectKey(key);
-		console.log('cache purged by hand', { app: `admin:${identity.email}`, key, purged: outcome.purged, reason: outcome.reason });
+		const actor = `admin:${identity.email}`;
+		console.log('cache purged by hand', { app: actor, key, purged: outcome.purged, reason: outcome.reason });
+		await recordActivity(env, { actor, action: 'purge', key });
 		return json({ key, purged: outcome.purged, reason: outcome.reason || null });
 	}
 

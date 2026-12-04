@@ -19,11 +19,16 @@
 
 const ASSERTION_HEADER = 'Cf-Access-Jwt-Assertion';
 const JWKS_TTL_MS = 60 * 60 * 1000;
+/** Minimum gap between forced JWKS refetches on unknown `kid` (prevents DoS amplification). */
+const JWKS_REFRESH_COOLDOWN_MS = 30 * 1000;
+const JWKS_FETCH_TIMEOUT_MS = 5 * 1000;
 /** Tolerated clock difference between Cloudflare's issuer and this isolate. */
 const CLOCK_SKEW_SECONDS = 60;
 
 /** @type {Map<string, { keys: Map<string, CryptoKey>, fetchedAt: number }>} */
 const jwksCache = new Map();
+/** @type {Map<string, Promise<Map<string, CryptoKey>>>} */
+const jwksInflight = new Map();
 
 /**
  * @typedef {{ ok: true, identity: { email: string, sub: string, owner: boolean } } | { ok: false, status: 401|403|503, reason: string }} AccessResult
@@ -81,23 +86,42 @@ function base64UrlJson(value) {
  * @returns {Promise<Map<string, CryptoKey>>}
  */
 async function signingKeys(teamDomain, forceRefresh) {
+	const now = Date.now();
 	const cached = jwksCache.get(teamDomain);
-	if (cached && !forceRefresh && Date.now() - cached.fetchedAt < JWKS_TTL_MS) return cached.keys;
-
-	const response = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`);
-	if (!response.ok) throw new Error(`Access certs returned ${response.status}`);
-	const body = await response.json();
-
-	const keys = new Map();
-	for (const jwk of Array.isArray(body?.keys) ? body.keys : []) {
-		if (jwk?.kty !== 'RSA' || !jwk.kid) continue;
-		keys.set(
-			jwk.kid,
-			await crypto.subtle.importKey('jwk', { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RS256', ext: true }, RSA_SHA256, false, ['verify']),
-		);
+	if (cached) {
+		const age = now - cached.fetchedAt;
+		if (!forceRefresh && age < JWKS_TTL_MS) return cached.keys;
+		if (forceRefresh && age < JWKS_REFRESH_COOLDOWN_MS) return cached.keys;
 	}
-	jwksCache.set(teamDomain, { keys, fetchedAt: Date.now() });
-	return keys;
+
+	const pending = jwksInflight.get(teamDomain);
+	if (pending) return pending;
+
+	const loader = (async () => {
+		const response = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`, {
+			signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
+		});
+		if (!response.ok) throw new Error(`Access certs returned ${response.status}`);
+		const body = await response.json();
+
+		const keys = new Map();
+		for (const jwk of Array.isArray(body?.keys) ? body.keys : []) {
+			if (jwk?.kty !== 'RSA' || !jwk.kid) continue;
+			keys.set(
+				jwk.kid,
+				await crypto.subtle.importKey('jwk', { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RS256', ext: true }, RSA_SHA256, false, ['verify']),
+			);
+		}
+		jwksCache.set(teamDomain, { keys, fetchedAt: Date.now() });
+		return keys;
+	})();
+
+	jwksInflight.set(teamDomain, loader);
+	try {
+		return await loader;
+	} finally {
+		jwksInflight.delete(teamDomain);
+	}
 }
 
 const RSA_SHA256 = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
@@ -105,6 +129,7 @@ const RSA_SHA256 = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
 /** For tests: forget cached signing keys. */
 export function resetAccessKeyCache() {
 	jwksCache.clear();
+	jwksInflight.clear();
 }
 
 /**
@@ -155,10 +180,10 @@ export async function verifyAccess(request, env) {
 	let key;
 	try {
 		key = (await signingKeys(config.teamDomain, false)).get(header.kid);
-		// Access rotates keys; an unknown kid earns one refetch before refusal.
+		// Access rotates keys; an unknown kid earns a cooldown-bounded refetch before refusal.
 		if (!key) key = (await signingKeys(config.teamDomain, true)).get(header.kid);
 	} catch (error) {
-		console.error('Access signing keys unavailable', { error: error.message });
+		console.error('Access signing keys unavailable', { error: error instanceof Error ? error.message : String(error) });
 		return { ok: false, status: 503, reason: 'keys-unavailable' };
 	}
 	if (!key) return { ok: false, status: 401, reason: 'unknown-key' };

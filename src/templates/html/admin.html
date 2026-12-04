@@ -4,6 +4,7 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="robots" content="noindex" />
+		<meta name="dxd-public-origin" content="{{PUBLIC_ORIGIN}}" />
 		<title>DXD CDN Admin</title>
 		<style nonce="{{NONCE}}">
 			:root {
@@ -933,8 +934,11 @@
 				return count.toLocaleString() + ' ' + word + (count === 1 ? '' : 's');
 			}
 
+			const PUBLIC_ORIGIN =
+				(document.querySelector('meta[name="dxd-public-origin"]')?.getAttribute('content') || location.origin).replace(/\/$/, '');
+
 			function publicUrl(key) {
-				return location.origin + '/' + key.split('/').map(encodeURIComponent).join('/');
+				return PUBLIC_ORIGIN + '/' + key.split('/').map(encodeURIComponent).join('/');
 			}
 
 			function extension(key) {
@@ -1536,6 +1540,7 @@
 				delete: 'Deleted',
 				move: 'Moved',
 				restore: 'Restored',
+				purge: 'Purged cache',
 				'token-create': 'Created app token',
 				'token-revoke': 'Revoked app token',
 			};

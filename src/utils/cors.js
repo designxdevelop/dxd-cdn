@@ -1,39 +1,23 @@
 /**
  * CORS utilities for DXD CDN
- * Handles cross-origin request validation and headers
+ * Handles cross-origin headers and preflight responses for public and API routes.
  */
 
 /**
- * Check if origin is a Webflow domain (.webflow.io)
- * @param {string} origin - Origin to check
- * @returns {boolean} True if valid Webflow domain
- */
-export function isWebflowDomain(origin) {
-	if (!origin || typeof origin !== 'string') return false;
-
-	try {
-		const url = new URL(origin);
-		return url.hostname.endsWith('.webflow.io');
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Get CORS headers for a request
- * Since we allow all origins (*), this returns permissive headers
- * @param {string} origin - Request origin (optional, for Vary header)
- * @returns {Object} Headers object with CORS headers
+ * Get CORS headers for public and Objects API responses.
+ * @param {string|null} [origin] - Request origin (optional, for Vary header)
+ * @returns {Record<string, string>}
  */
 export function getCorsHeaders(origin = null) {
+	/** @type {Record<string, string>} */
 	const headers = {
 		'Access-Control-Allow-Origin': '*',
 		'Access-Control-Allow-Methods': 'GET, HEAD, PUT, POST, DELETE, OPTIONS',
 		'Access-Control-Allow-Headers':
 			'Content-Type, Authorization, X-DXD-Object-Key, X-DXD-Cache-Control, X-DXD-Overwrite, X-DXD-Json-Envelope',
+		'Access-Control-Expose-Headers': 'ETag, Content-Length, Content-Type, Accept-Ranges, Content-Range, X-DXD-Object-Key, X-DXD-Object-Size, X-DXD-Content-Type, X-DXD-Cache-Control, X-DXD-SHA256',
 	};
 
-	// Add Vary header if origin is present for proper caching
 	if (origin) {
 		headers['Vary'] = 'Origin';
 	}
@@ -43,7 +27,7 @@ export function getCorsHeaders(origin = null) {
 
 /**
  * JSON API responses: never cache, always CORS.
- * @returns {Object}
+ * @returns {Record<string, string>}
  */
 export function jsonApiHeaders() {
 	return {
@@ -54,7 +38,8 @@ export function jsonApiHeaders() {
 }
 
 /**
- * Handle CORS preflight requests (OPTIONS)
+ * Handle CORS preflight requests (OPTIONS) for public & token-authenticated routes.
+ * Never used for `/admin/*`.
  * @returns {Response} Preflight response with CORS headers
  */
 export function handleCorsPreflightRequest() {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { MAX_LIST_PAGES, analyticsKeysFor, getFileStats, getFilesList, getUniqueFilename, listAllKeys, trackFileRequest } from './files.js';
+import { MAX_LIST_PAGES, analyticsKeysFor, getFileStats, getFilesList, listAllKeys, trackFileRequest } from './files.js';
 
 /**
  * R2 semantics that matter here: `list` returns at most `limit` keys (1000 max)
@@ -232,23 +232,5 @@ describe('getFileStats', () => {
 describe('analyticsKeysFor', () => {
 	test('names both locations so a delete clears either', () => {
 		expect(analyticsKeysFor('acme/a.js')).toEqual(['_cdn/analytics/acme/a.js.json', 'analytics/acme/a.js.json']);
-	});
-});
-
-describe('getUniqueFilename', () => {
-	test('checks existence with head rather than downloading bodies', async () => {
-		const seen = [];
-		const bucket = {
-			async head(key) {
-				seen.push(key);
-				return key === 'acme/a.txt' ? { key } : null;
-			},
-			async get() {
-				throw new Error('get should not be called to test existence');
-			},
-		};
-
-		expect(await getUniqueFilename(bucket, 'acme/a.txt')).toBe('acme/a-1.txt');
-		expect(seen).toEqual(['acme/a.txt', 'acme/a-1.txt']);
 	});
 });

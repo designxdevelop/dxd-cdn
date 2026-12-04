@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { fetchGithub, isAllowedGithubHost } from './github.js';
+import { fetchGithub, isAllowedGithubHost, isAllowedGithubRepo, isValidGithubProxyTarget } from './github.js';
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -73,5 +73,28 @@ describe('fetchGithub', () => {
 		await expect(fetchGithub('https://api.github.com/repos/a/b', { GITHUB_TOKEN: 'secret' })).rejects.toThrow(
 			/Blocked GitHub redirect/,
 		);
+	});
+
+	test('omits Authorization header when GITHUB_TOKEN is unset', async () => {
+		const fetchMock = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await fetchGithub('https://raw.githubusercontent.com/owner/repo/main/file.js', {});
+		expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
+	});
+});
+
+describe('GitHub proxy allowlist & validation', () => {
+	test('enforces GITHUB_ALLOWED_REPOS when configured', () => {
+		expect(isAllowedGithubRepo('public-lib', { GITHUB_ALLOWED_REPOS: 'public-lib, other-lib' })).toBe(true);
+		expect(isAllowedGithubRepo('private-secrets', { GITHUB_ALLOWED_REPOS: 'public-lib, other-lib' })).toBe(false);
+		expect(isAllowedGithubRepo('anything', {})).toBe(true);
+	});
+
+	test('rejects traversal and malformed segments', () => {
+		expect(isValidGithubProxyTarget('my-repo', 'v1.0.0', 'dist/app.js')).toBe(true);
+		expect(isValidGithubProxyTarget('..', 'v1.0.0', 'dist/app.js')).toBe(false);
+		expect(isValidGithubProxyTarget('my-repo', '../main', 'dist/app.js')).toBe(false);
+		expect(isValidGithubProxyTarget('my-repo', 'v1.0.0', '../secret.env')).toBe(false);
 	});
 });

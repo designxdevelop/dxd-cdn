@@ -60,7 +60,7 @@ Webflow / client sites keep a **stable** script tag:
 <script src="https://cdn.designxdevelop.com/heard/hp/prod/personalization.js" async></script>
 ```
 
-Live keys use `Cache-Control: public, max-age=0, must-revalidate` on the browser **and** Cloudflare cache headers. Browsers revalidate on the next page load — no hard refresh, no `?v=` on the embed. There is no 60s edge copy of live files; each GET hits the Worker/R2 (usually a cheap `304`). Hashed snapshots stay `immutable` for rollback.
+Live keys send `Cache-Control: public, max-age=0, must-revalidate` to browsers, so visitors revalidate on the next page load with no hard refresh and no `?v=` on the embed. At Cloudflare's edge, live keys are cached for `LIVE_EDGE_MAX_AGE` seconds (`3600` in production) and purged immediately on every write through the Objects API or `CdnObjects`. Hashed snapshots stay `immutable` for rollback and cannot be overwritten.
 
 After this Worker is deployed, **republish existing live keys** (Heard `personalization.js`, Studio `config.json`, etc.). Overwriting R2 updates new visitors. Browsers that already stored the URL as `immutable` will not recheck — those clients need a new hashed/versioned URL or an explicit cache purge.
 

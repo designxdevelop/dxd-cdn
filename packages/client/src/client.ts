@@ -25,6 +25,8 @@ export type PutObjectResult = {
    * until `LIVE_EDGE_MAX_AGE` elapses — worth logging in CI.
    */
   purged?: boolean;
+  /** Lowercase hex SHA-256 of the stored bytes when available. */
+  sha256?: string | null;
 };
 
 export type GetObjectMetaResult = {
@@ -34,7 +36,18 @@ export type GetObjectMetaResult = {
   uploaded: string;
   contentType: string | null;
   cacheControl: string | null;
+  sha256?: string | null;
   url: string;
+};
+
+export type HeadObjectResult = {
+  key: string;
+  size: number;
+  etag: string;
+  lastModified: string | null;
+  contentType: string | null;
+  cacheControl: string | null;
+  sha256: string | null;
 };
 
 export type ListObjectsInput = {
@@ -69,9 +82,15 @@ export type ListObjectsResult = {
 export type DxdCdnClientOptions = {
   /** e.g. https://cdn.designxdevelop.com */
   origin: string;
-  /** A scoped app token from APP_TOKENS, or the operator UPLOAD_PASSWORD */
-  uploadPassword: string;
+  /** A scoped app token (preferred) or the operator UPLOAD_PASSWORD. */
+  token?: string;
+  /** @deprecated Use `token`. Kept for backwards compatibility. */
+  uploadPassword?: string;
   fetch?: typeof fetch;
+  /** Per-request timeout in ms (default 30_000; 0 disables). */
+  timeoutMs?: number;
+  /** Retries on transient 429/5xx/network errors (default 2). */
+  retries?: number;
 };
 
 export type PublishVersionedInput = {
@@ -115,34 +134,81 @@ export type PublishVersionedResult = {
   reusedExistingSnapshot: boolean;
 };
 
+/** Structured error thrown by `DxdCdnClient` on non-2xx responses. */
+export class DxdCdnError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly key?: string;
+
+  constructor(message: string, options: { status: number; code?: string; key?: string }) {
+    super(message);
+    this.name = 'DxdCdnError';
+    this.status = options.status;
+    this.code = options.code;
+    this.key = options.key;
+  }
+}
+
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
 function assertOk(res: Response, body: unknown): void {
   if (res.ok) return;
-  const message =
-    typeof body === 'object' && body && 'error' in body
-      ? String((body as { error: unknown }).error)
-      : `CDN request failed (${res.status})`;
-  throw new Error(message);
+  const record = typeof body === 'object' && body ? (body as Record<string, unknown>) : null;
+  const message = record && 'error' in record ? String(record.error) : `CDN request failed (${res.status})`;
+  const code = record && typeof record.code === 'string' ? record.code : undefined;
+  const key = record && typeof record.key === 'string' ? record.key : undefined;
+  throw new DxdCdnError(message, { status: res.status, code, key });
 }
 
 /**
- * Authenticated client for `PUT|GET /api/objects`.
+ * Authenticated client for `PUT|GET|HEAD|DELETE /api/objects`.
  * Project-agnostic — any DXD app or CI job can use this.
  */
 export class DxdCdnClient {
   readonly origin: string;
-  private readonly uploadPassword: string;
+  private readonly authToken: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly retries: number;
 
   constructor(options: DxdCdnClientOptions) {
+    const authToken = (options.token ?? options.uploadPassword ?? '').trim();
+    if (!authToken) {
+      throw new Error('DxdCdnClient requires a `token` (or `uploadPassword`).');
+    }
     this.origin = options.origin.replace(/\/$/, '');
-    this.uploadPassword = options.uploadPassword;
-    this.fetchImpl = options.fetch ?? fetch;
+    this.authToken = authToken;
+    // Wrap default fetch so calling it never loses `globalThis` binding in browsers/Workers.
+    this.fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.retries = Math.max(0, options.retries ?? 2);
   }
 
   private authHeaders(extra?: HeadersInit): Headers {
     const headers = new Headers(extra);
-    headers.set('Authorization', `Bearer ${this.uploadPassword}`);
+    headers.set('Authorization', `Bearer ${this.authToken}`);
     return headers;
+  }
+
+  private async request(input: string | URL, init: RequestInit): Promise<Response> {
+    let attempt = 0;
+    for (;;) {
+      const signal =
+        !init.signal && this.timeoutMs > 0 && typeof AbortSignal?.timeout === 'function'
+          ? AbortSignal.timeout(this.timeoutMs)
+          : init.signal;
+      try {
+        const res = await this.fetchImpl(input, signal ? { ...init, signal } : init);
+        if (!RETRYABLE_STATUSES.has(res.status) || attempt >= this.retries) {
+          return res;
+        }
+      } catch (error) {
+        if (attempt >= this.retries) throw error;
+      }
+      const delayMs = Math.min(2000, 150 * 2 ** attempt);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      attempt++;
+    }
   }
 
   async putObject(input: PutObjectInput): Promise<PutObjectResult> {
@@ -153,7 +219,7 @@ export class DxdCdnClient {
       'X-DXD-Overwrite': input.overwrite === false ? 'false' : 'true',
     });
 
-    const res = await this.fetchImpl(`${this.origin}/api/objects`, {
+    const res = await this.request(`${this.origin}/api/objects`, {
       method: 'PUT',
       headers,
       body: input.body as BodyInit,
@@ -164,12 +230,35 @@ export class DxdCdnClient {
     return json;
   }
 
+  async headObject(key: string): Promise<HeadObjectResult | null> {
+    const url = new URL(`${this.origin}/api/objects`);
+    url.searchParams.set('key', key);
+
+    const res = await this.request(url, {
+      method: 'HEAD',
+      headers: this.authHeaders(),
+    });
+
+    if (res.status === 404) return null;
+    if (!res.ok) assertOk(res, null);
+
+    return {
+      key: res.headers.get('X-DXD-Object-Key') || key,
+      size: Number(res.headers.get('X-DXD-Object-Size')) || 0,
+      etag: res.headers.get('ETag') || '',
+      lastModified: res.headers.get('Last-Modified'),
+      contentType: res.headers.get('X-DXD-Content-Type'),
+      cacheControl: res.headers.get('X-DXD-Cache-Control'),
+      sha256: res.headers.get('X-DXD-SHA256'),
+    };
+  }
+
   async getObjectMeta(key: string): Promise<GetObjectMetaResult | null> {
     const url = new URL(`${this.origin}/api/objects`);
     url.searchParams.set('key', key);
     url.searchParams.set('as', 'meta');
 
-    const res = await this.fetchImpl(url, {
+    const res = await this.request(url, {
       method: 'GET',
       headers: this.authHeaders(),
     });
@@ -185,7 +274,7 @@ export class DxdCdnClient {
     const url = new URL(`${this.origin}/api/objects`);
     url.searchParams.set('key', key);
 
-    const res = await this.fetchImpl(url, {
+    const res = await this.request(url, {
       method: 'DELETE',
       headers: this.authHeaders(),
     });
@@ -207,7 +296,7 @@ export class DxdCdnClient {
     if (input.limit) url.searchParams.set('limit', String(input.limit));
     if (input.delimiter) url.searchParams.set('delimiter', input.delimiter);
 
-    const res = await this.fetchImpl(url, {
+    const res = await this.request(url, {
       method: 'GET',
       headers: this.authHeaders(),
     });
@@ -236,7 +325,7 @@ export class DxdCdnClient {
     url.searchParams.set('key', key);
     url.searchParams.set('as', 'body');
 
-    const res = await this.fetchImpl(url, {
+    const res = await this.request(url, {
       method: 'GET',
       headers: this.authHeaders(),
     });
@@ -253,9 +342,32 @@ export class DxdCdnClient {
     };
   }
 
+  /** Binary-safe authenticated object download. */
+  async getObjectBytes(key: string): Promise<{ contentType: string; bytes: Uint8Array } | null> {
+    const url = new URL(`${this.origin}/api/objects`);
+    url.searchParams.set('key', key);
+    url.searchParams.set('as', 'body');
+
+    const res = await this.request(url, {
+      method: 'GET',
+      headers: this.authHeaders(),
+    });
+
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const json = await res.json().catch(() => ({}));
+      assertOk(res, json);
+    }
+
+    return {
+      contentType: res.headers.get('Content-Type') || 'application/octet-stream',
+      bytes: new Uint8Array(await res.arrayBuffer()),
+    };
+  }
+
   /** Unauthenticated public GET (what browsers / embeds use). */
   async fetchPublic(key: string, cacheBust?: string | number): Promise<Response> {
-    return this.fetchImpl(publicUrl(this.origin, key, cacheBust), {
+    return this.request(publicUrl(this.origin, key, cacheBust), {
       method: 'GET',
       headers: { Accept: 'application/json, */*' },
     });
@@ -324,12 +436,19 @@ export class DxdCdnClient {
     } catch (error) {
       // Snapshot writes are create-only, so redeploying unchanged content hits
       // 409. That is the success case for an idempotent deploy, as long as what
-      // is already there really is what we were about to write.
+      // is already there matches both byte length and SHA-256 checksum (when available).
       if (!isObjectExistsError(error)) throw error;
 
       const existing = await this.getObjectMeta(versionedKey);
       const expectedSize = byteLength(input.body);
-      if (!existing || existing.size !== expectedSize) {
+      const sizeMatches = Boolean(existing && existing.size === expectedSize);
+      let hashMatches = true;
+      if (sizeMatches && existing?.sha256) {
+        const expectedHash = await sha256Hex(input.body);
+        hashMatches = existing.sha256.toLowerCase() === expectedHash;
+      }
+
+      if (!existing || !sizeMatches || !hashMatches) {
         throw new Error(
           `Snapshot ${versionedKey} already exists with different content ` +
             `(${existing ? `${existing.size} bytes` : 'unreadable'}, expected ${expectedSize}). ` +
@@ -343,6 +462,7 @@ export class DxdCdnClient {
         key: existing.key,
         url: existing.url,
         cacheControl: existing.cacheControl ?? input.immutableCacheControl,
+        sha256: existing.sha256,
       };
     }
 
@@ -364,13 +484,30 @@ export class DxdCdnClient {
   }
 }
 
-/** The Worker answers a create-only collision with 409 and this message. */
+/** The Worker answers a create-only collision with 409 (`EXISTS`). */
 function isObjectExistsError(error: unknown): boolean {
+  if (error instanceof DxdCdnError) {
+    return error.status === 409 || error.code === 'EXISTS';
+  }
   return error instanceof Error && /\bObject exists\b/.test(error.message);
+}
+
+function toBytes(body: string | Uint8Array | ArrayBuffer): Uint8Array<ArrayBuffer> {
+  if (typeof body === 'string') return new TextEncoder().encode(body);
+  if (body instanceof Uint8Array) {
+    const copy = new Uint8Array(body.byteLength);
+    copy.set(body);
+    return copy;
+  }
+  return new Uint8Array(body);
 }
 
 function byteLength(body: string | Uint8Array | ArrayBuffer): number {
   if (typeof body === 'string') return new TextEncoder().encode(body).length;
-  if (body instanceof Uint8Array) return body.byteLength;
   return body.byteLength;
+}
+
+async function sha256Hex(body: string | Uint8Array | ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', toBytes(body));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }

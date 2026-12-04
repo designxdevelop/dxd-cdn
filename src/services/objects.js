@@ -9,13 +9,22 @@ import {
 	CONTENT_TYPES,
 	DEFAULT_CDN_ORIGIN,
 	IMMUTABLE_CACHE_CONTROL,
+	MAX_OBJECT_KEY_BYTES,
 	MUTABLE_CACHE_CONTROL,
-	RESERVED_KEY_PREFIXES,
+	fileExtension,
+	isReservedKey,
 } from '../config/constants.js';
+import { isImmutableCacheControl } from '../utils/cache.js';
 import { analyticsKeysFor } from '../utils/files.js';
-import { VERSION_ID, pruneVersions, recordActivity, snapshotVersion, versionKey } from './history.js';
 import { purgeObjectKey } from '../utils/purge.js';
+import { reservedSkipCursor } from '../utils/r2.js';
+import { VERSION_ID, moveVersions, pruneVersions, recordActivity, snapshotVersion, versionKey } from './history.js';
 import { ALL_PREFIXES, scopeAllows } from './scopes.js';
+
+export { isReservedKey };
+
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const UTF8 = new TextEncoder();
 
 /**
  * @param {string} path
@@ -23,21 +32,14 @@ import { ALL_PREFIXES, scopeAllows } from './scopes.js';
  */
 export function normalizeObjectKey(path) {
 	if (!path || typeof path !== 'string') return null;
+	if (CONTROL_CHARS.test(path)) return null;
 	const cleaned = path.replace(/^\/+/, '').replace(/\\/g, '/');
 	if (!cleaned || cleaned.includes('?') || cleaned.includes('#')) return null;
 	if (isReservedKey(cleaned)) return null;
 	const segments = cleaned.split('/');
 	if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return null;
+	if (UTF8.encode(cleaned).byteLength > MAX_OBJECT_KEY_BYTES) return null;
 	return cleaned;
-}
-
-/**
- * @param {string} key
- * @returns {boolean}
- */
-export function isReservedKey(key) {
-	const cleaned = String(key || '').replace(/^\/+/, '');
-	return RESERVED_KEY_PREFIXES.some((prefix) => cleaned.startsWith(prefix));
 }
 
 /**
@@ -109,8 +111,27 @@ export function resolveCacheControl(value) {
  */
 export function publicOrigin(env, requestOrigin) {
 	if (requestOrigin) return requestOrigin.replace(/\/$/, '');
-	if (env.PUBLIC_ORIGIN) return String(env.PUBLIC_ORIGIN).replace(/\/$/, '');
+	if (env?.PUBLIC_ORIGIN) return String(env.PUBLIC_ORIGIN).replace(/\/$/, '');
 	return DEFAULT_CDN_ORIGIN;
+}
+
+/**
+ * Dedicated origin for `/admin` when configured in non-development environments.
+ * Returns `null` when `/admin` shares the request origin (local `wrangler dev` or unset).
+ * @param {Object} env
+ * @returns {string|null}
+ */
+export function adminOrigin(env) {
+	if (env?.ENVIRONMENT === 'development') return null;
+	const raw = String(env?.ADMIN_ORIGIN || '').trim();
+	if (!raw) return null;
+	try {
+		const parsed = new URL(raw);
+		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+		return parsed.origin;
+	} catch {
+		return null;
+	}
 }
 
 /**
@@ -120,15 +141,44 @@ export function publicOrigin(env, requestOrigin) {
  */
 function contentTypeForKey(key, explicit) {
 	if (explicit) return explicit;
-	const extension = key.split('.').pop()?.toLowerCase() || '';
+	const extension = fileExtension(key);
 	return CONTENT_TYPES[extension] || 'application/octet-stream';
+}
+
+/**
+ * @param {ArrayBuffer|Uint8Array|undefined} bytes
+ * @returns {string|null}
+ */
+function bytesToHex(bytes) {
+	if (!bytes) return null;
+	const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+	return [...view].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Compute SHA-256 digest for in-memory bodies so R2 stores a native integrity
+ * checksum without buffering `ReadableStream` uploads.
+ * @param {unknown} body
+ * @returns {Promise<ArrayBuffer|null>}
+ */
+async function bodySha256(body) {
+	if (typeof body === 'string') {
+		return crypto.subtle.digest('SHA-256', UTF8.encode(body));
+	}
+	if (body instanceof ArrayBuffer) {
+		return crypto.subtle.digest('SHA-256', body);
+	}
+	if (ArrayBuffer.isView(body)) {
+		return crypto.subtle.digest('SHA-256', body);
+	}
+	return null;
 }
 
 /**
  * @param {Object} env
  * @param {import('./scopes.js').Scope} scope
  * @param {{ key: string, body: BodyInit, contentType?: string, cacheControl?: string, overwrite?: boolean, origin?: string }} input
- * @returns {Promise<{ ok: true, key: string, url: string, cacheControl: string, purged: boolean } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ * @returns {Promise<{ ok: true, key: string, url: string, cacheControl: string, purged: boolean, sha256?: string|null } | { ok: false, code: ObjectErrorCode, key?: string }>}
  */
 export async function storeObject(env, scope, input) {
 	const key = normalizeObjectKey(input.key);
@@ -143,22 +193,28 @@ export async function storeObject(env, scope, input) {
 	const origin = publicOrigin(env, input.origin);
 	const createOnly = cacheControl === IMMUTABLE_CACHE_CONTROL || input.overwrite === false;
 
-	if (createOnly) {
-		const existing = await env.CDN_BUCKET.head(key);
-		if (existing) {
+	const existing = typeof env.CDN_BUCKET.head === 'function' ? await env.CDN_BUCKET.head(key) : null;
+	if (existing) {
+		// Never overwrite an existing immutable snapshot, even on a default mutable PUT.
+		if (createOnly || isImmutableCacheControl(existing.httpMetadata?.cacheControl)) {
 			return { ok: false, code: 'EXISTS', key };
 		}
 	}
 
 	// A live key that is about to be replaced keeps its outgoing copy.
-	const previous = createOnly ? null : await snapshotVersion(env, key, scope.app, 'replaced');
+	const previous = !createOnly && existing ? await snapshotVersion(env, key, scope.app, 'replaced', { existing }) : null;
 
+	const digest = await bodySha256(input.body);
+	/** @type {R2PutOptions} */
 	const putOptions = {
 		httpMetadata: {
 			contentType,
 			cacheControl,
 		},
 	};
+	if (digest) {
+		putOptions.sha256 = digest;
+	}
 	if (createOnly) {
 		putOptions.onlyIf = new Headers({ 'If-None-Match': '*' });
 	}
@@ -171,6 +227,7 @@ export async function storeObject(env, scope, input) {
 	// Immutable keys are create-only, so nothing cached under them can go stale.
 	// Live keys can be republished, so the edge copy has to go.
 	const purge = createOnly ? { purged: false, reason: 'immutable' } : await purgeObjectKey(key);
+	const sha256 = bytesToHex(written?.checksums?.sha256) || bytesToHex(digest || undefined);
 
 	console.log('object stored', { app: scope.app, key, cacheControl, purged: purge.purged, purgeReason: purge.reason });
 	await recordActivity(env, {
@@ -187,6 +244,7 @@ export async function storeObject(env, scope, input) {
 		url: `${origin}/${key}`,
 		cacheControl,
 		purged: purge.purged,
+		...(sha256 ? { sha256 } : {}),
 	};
 }
 
@@ -196,7 +254,7 @@ export async function storeObject(env, scope, input) {
  * @param {import('./scopes.js').Scope} scope
  * @param {string} key
  * @param {string} [origin]
- * @returns {Promise<{ ok: true, key: string, size: number, etag: string, uploaded: Date, contentType: string|null, cacheControl: string|null, url: string } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ * @returns {Promise<{ ok: true, key: string, size: number, etag: string, uploaded: Date, contentType: string|null, cacheControl: string|null, sha256: string|null, url: string } | { ok: false, code: ObjectErrorCode, key?: string }>}
  */
 export async function loadObjectMeta(env, scope, key, origin) {
 	const normalized = normalizeObjectKey(key);
@@ -214,6 +272,7 @@ export async function loadObjectMeta(env, scope, key, origin) {
 		uploaded: object.uploaded,
 		contentType: object.httpMetadata?.contentType || null,
 		cacheControl: object.httpMetadata?.cacheControl || null,
+		sha256: bytesToHex(object.checksums?.sha256),
 		url: `${publicOrigin(env, origin)}/${normalized}`,
 	};
 }
@@ -251,7 +310,7 @@ export async function removeObject(env, scope, key, options = {}) {
 	if (!existing) return { ok: false, code: 'NOT_FOUND', key: normalized };
 
 	// The last copy stays restorable until the nightly clean-up expires it.
-	const kept = options.keepVersion === false ? null : await snapshotVersion(env, normalized, scope.app, 'deleted');
+	const kept = options.keepVersion === false ? null : await snapshotVersion(env, normalized, scope.app, 'deleted', { existing });
 
 	await env.CDN_BUCKET.delete(normalized);
 	try {
@@ -288,18 +347,41 @@ export async function moveObject(env, scope, from, to, origin) {
 	if (!scopeAllows(scope, 'get', source) || !scopeAllows(scope, 'delete', source)) return { ok: false, code: 'FORBIDDEN', key: source };
 	if (!scopeAllows(scope, 'put', target)) return { ok: false, code: 'FORBIDDEN', key: target };
 
+	// Check destination first so we never open & cancel a source body stream on conflict.
+	if (await env.CDN_BUCKET.head(target)) {
+		return { ok: false, code: 'EXISTS', key: target };
+	}
+
 	const object = await env.CDN_BUCKET.get(source);
 	if (!object) return { ok: false, code: 'NOT_FOUND', key: source };
 
-	const written = await env.CDN_BUCKET.put(target, object.body, {
-		httpMetadata: object.httpMetadata,
-		customMetadata: object.customMetadata,
-		onlyIf: new Headers({ 'If-None-Match': '*' }),
-	});
-	if (written === null) return { ok: false, code: 'EXISTS', key: target };
+	let written;
+	try {
+		written = await env.CDN_BUCKET.put(target, object.body, {
+			httpMetadata: object.httpMetadata,
+			customMetadata: object.customMetadata,
+			onlyIf: new Headers({ 'If-None-Match': '*' }),
+		});
+	} catch (error) {
+		try {
+			await object.body?.cancel?.();
+		} catch {
+			// already consumed or cancelled
+		}
+		throw error;
+	}
+	if (written === null) {
+		try {
+			await object.body?.cancel?.();
+		} catch {
+			// already consumed or cancelled
+		}
+		return { ok: false, code: 'EXISTS', key: target };
+	}
 
 	const removed = await removeObject(env, scope, source, { keepVersion: false, log: false });
 	if (!removed.ok) return removed;
+	await moveVersions(env, source, target);
 
 	console.log('object moved', { app: scope.app, from: source, to: target });
 	await recordActivity(env, { actor: scope.app, action: 'move', key: source, to: target, size: written?.size });
@@ -324,14 +406,29 @@ export async function restoreVersion(env, scope, key, versionId, origin) {
 	if (!VERSION_ID.test(String(versionId || ''))) return { ok: false, code: 'NOT_FOUND', key: normalized };
 
 	const current = await env.CDN_BUCKET.head(normalized);
-	if (current?.httpMetadata?.cacheControl === IMMUTABLE_CACHE_CONTROL) return { ok: false, code: 'EXISTS', key: normalized };
+	if (isImmutableCacheControl(current?.httpMetadata?.cacheControl)) return { ok: false, code: 'EXISTS', key: normalized };
 
-	const version = await env.CDN_BUCKET.get(versionKey(normalized, versionId));
+	const vKey = versionKey(normalized, versionId);
+	if (!(await env.CDN_BUCKET.head(vKey))) return { ok: false, code: 'NOT_FOUND', key: normalized };
+
+	// Snapshot current BEFORE opening version.body so two R2 streams aren't held open at once.
+	// Pruning waits until the restore is written, so it cannot remove the copy being read.
+	const previous = current ? await snapshotVersion(env, normalized, scope.app, 'replaced', { prune: false, existing: current }) : null;
+
+	const version = await env.CDN_BUCKET.get(vKey);
 	if (!version) return { ok: false, code: 'NOT_FOUND', key: normalized };
 
-	// Pruning waits until the restore is written, so it cannot remove the copy being read.
-	const previous = current ? await snapshotVersion(env, normalized, scope.app, 'replaced', { prune: false }) : null;
-	const written = await env.CDN_BUCKET.put(normalized, version.body, { httpMetadata: version.httpMetadata });
+	let written;
+	try {
+		written = await env.CDN_BUCKET.put(normalized, version.body, { httpMetadata: version.httpMetadata });
+	} catch (error) {
+		try {
+			await version.body?.cancel?.();
+		} catch {
+			// already consumed or cancelled
+		}
+		throw error;
+	}
 	await pruneVersions(env, normalized);
 	const purge = await purgeObjectKey(normalized);
 
@@ -353,7 +450,7 @@ export const MAX_LIST_LIMIT = 1000;
  * @returns {string|null} null when the scope cannot imply a prefix.
  */
 function resolveListPrefix(scope, requested) {
-	if (requested) return requested.replace(/^\/+/, '');
+	if (requested) return requested.replace(/^\/+/, '').replace(/\\/g, '/');
 	const prefixes = Array.isArray(scope?.prefixes) ? scope.prefixes : [];
 	if (prefixes.includes(ALL_PREFIXES)) return '';
 	if (prefixes.length === 1) return prefixes[0];
@@ -363,44 +460,92 @@ function resolveListPrefix(scope, requested) {
 /**
  * Paginated, prefix-scoped listing. Returns one R2 page plus its cursor rather
  * than silently stopping at the first 1000 keys.
+ *
+ * Enforces `scopeAllows` on every returned object and folder prefix so tokens
+ * whose prefix has no trailing slash (e.g. `"heard"` or an exact single-object
+ * key) can never receive sibling keys (`"heard-staging/..."`).
+ *
  * @param {Object} env
  * @param {import('./scopes.js').Scope} scope
- * @param {{ prefix?: string, cursor?: string, limit?: number, delimiter?: string }} [options]
+ * @param {{ prefix?: string, cursor?: string, limit?: number|string|null, delimiter?: string }} [options]
  * @returns {Promise<{ ok: true, prefix: string, objects: Array<{ key: string, size: number, uploaded: string, etag: string, contentType: string|null, cacheControl: string|null }>, prefixes: string[], truncated: boolean, cursor: string|null } | { ok: false, code: ObjectErrorCode, key?: string }>}
  */
 export async function listObjects(env, scope, options = {}) {
-	const prefix = resolveListPrefix(scope, String(options.prefix || ''));
+	const rawRequested = String(options.prefix || '');
+	if (CONTROL_CHARS.test(rawRequested) || rawRequested.includes('?') || rawRequested.includes('#')) {
+		return { ok: false, code: 'INVALID_KEY' };
+	}
+
+	const prefix = resolveListPrefix(scope, rawRequested);
 	if (prefix === null) return { ok: false, code: 'FORBIDDEN' };
+	if (prefix) {
+		const segments = prefix.replace(/\/+$/, '').split('/');
+		if (segments.some((segment) => segment === '.' || segment === '..')) {
+			return { ok: false, code: 'INVALID_KEY', key: prefix };
+		}
+		if (isReservedKey(prefix)) {
+			return { ok: false, code: 'INVALID_KEY', key: prefix };
+		}
+	}
 	if (!scopeAllows(scope, 'list', prefix || ALL_PREFIXES)) return { ok: false, code: 'FORBIDDEN', key: prefix };
 
 	const requestedLimit = Number(options.limit);
 	const limit =
 		Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.min(Math.floor(requestedLimit), MAX_LIST_LIMIT) : MAX_LIST_LIMIT;
 
-	const page = await env.CDN_BUCKET.list({
-		prefix: prefix || undefined,
-		cursor: options.cursor || undefined,
-		delimiter: options.delimiter || undefined,
-		limit,
-		include: ['httpMetadata'],
-	});
+	let cursor = options.cursor || undefined;
+	let startAfter;
+	let page;
+	let objects = [];
+	let prefixes = [];
+
+	// When an operator lists the whole bucket (`prefix === ''`), skip over
+	// reserved subtrees (`_cdn/`, `analytics/`) so callers don't receive empty pages.
+	for (let attempt = 0; attempt < 5; attempt++) {
+		/** @type {R2ListOptions} */
+		const listOptions = {
+			prefix: prefix || undefined,
+			delimiter: options.delimiter || undefined,
+			limit,
+			include: ['httpMetadata'],
+		};
+		if (cursor) listOptions.cursor = cursor;
+		if (startAfter) listOptions.startAfter = startAfter;
+
+		page = await env.CDN_BUCKET.list(listOptions);
+		objects = page.objects
+			.filter((object) => !isReservedKey(object.key) && scopeAllows(scope, 'list', object.key))
+			.map((object) => ({
+				key: object.key,
+				size: object.size,
+				uploaded: object.uploaded instanceof Date ? object.uploaded.toISOString() : object.uploaded,
+				etag: object.httpEtag,
+				contentType: object.httpMetadata?.contentType || null,
+				cacheControl: object.httpMetadata?.cacheControl || null,
+			}));
+		prefixes = (page.delimitedPrefixes || []).filter(
+			(delimited) => !isReservedKey(delimited) && scopeAllows(scope, 'list', delimited),
+		);
+
+		if (objects.length || prefixes.length || !page.truncated) break;
+
+		const lastKey = page.objects[page.objects.length - 1]?.key || '';
+		const skipTo = !prefix && lastKey ? reservedSkipCursor(lastKey) : null;
+		if (skipTo) {
+			cursor = undefined;
+			startAfter = skipTo;
+		} else {
+			cursor = page.cursor;
+			startAfter = undefined;
+		}
+	}
 
 	return {
 		ok: true,
 		prefix,
-		// Platform bookkeeping under the reserved prefixes is nobody's file.
-		objects: page.objects
-			.filter((object) => !isReservedKey(object.key))
-			.map((object) => ({
-			key: object.key,
-			size: object.size,
-			uploaded: object.uploaded instanceof Date ? object.uploaded.toISOString() : object.uploaded,
-			etag: object.httpEtag,
-			contentType: object.httpMetadata?.contentType || null,
-				cacheControl: object.httpMetadata?.cacheControl || null,
-			})),
-		prefixes: (page.delimitedPrefixes || []).filter((prefix) => !isReservedKey(prefix)),
-		truncated: Boolean(page.truncated),
-		cursor: page.truncated ? page.cursor : null,
+		objects,
+		prefixes,
+		truncated: Boolean(page?.truncated),
+		cursor: page?.truncated ? page.cursor : null,
 	};
 }

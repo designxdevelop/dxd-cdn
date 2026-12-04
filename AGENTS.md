@@ -5,20 +5,21 @@ Cloudflare Worker CDN for uploads, browsing, GitHub proxying, and direct R2 serv
 ## Commands
 
 - `npm run dev` (or `npm run start`) runs local Wrangler development.
-- `npm run typecheck` checks the client package; `npm test` runs the client tests plus the Worker tests, which execute inside `workerd` against a local R2 bucket.
-- CI (`.github/workflows/ci.yml`) runs `npm ci`, the typecheck, `npm test`, and a `wrangler deploy --dry-run` build on every pull request and on pushes to `main`.
+- `npm run typecheck` checks both the Worker (`tsconfig.json`, `checkJs: true`) and `@dxd/cdn`; `npm run build:client` builds `@dxd/cdn` declarations/JS; `npm test` runs the client tests plus the Worker tests inside `workerd` against a local R2 bucket.
+- CI (`.github/workflows/ci.yml`) runs `npm ci`, the typecheck, `npm run build:client`, `npm test`, and a `wrangler deploy --dry-run` build on every pull request and on pushes to `main`.
 - `./scripts/smoke.sh` exercises the documented end-to-end path against a running `npm run dev`.
 - Use `npm run deploy` only for an explicitly authorized deployment.
 
 ## Worker constraints
 
 - Use ESM imports with explicit `.js` extensions.
-- Bindings are `CDN_BUCKET`, `UPLOAD_PASSWORD`, `APP_TOKENS`, `GITHUB_TOKEN`, `ENVIRONMENT`, `PUBLIC_ORIGIN`, `LIVE_EDGE_MAX_AGE`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ADMIN_OWNERS`, `CF_ZONE_ID`, and `CF_ANALYTICS_TOKEN`.
-- `/admin` and `/admin/api/*` are the admin panel. Every request there must pass `verifyAccess` (`src/services/access.js`), writes must pass the Origin and `X-DXD-Admin` check, and no bucket token may ever be sent to the browser or read from a URL. The one exception is a new app token, shown once to the owner who creates it. See `docs/admin-panel.md`.
-- Versions (`_cdn/versions/`), the activity log (`_cdn/activity/`) and panel-made app tokens (`_cdn/tokens/`) live in the bucket under the reserved `_cdn/` prefix. Write them only through `src/services/history.js` and `src/services/tokens.js`; a nightly cron (`scheduled` in `src/index.js`) expires the first two.
-- Keep Objects API semantics in `docs/api-objects.md`: public GET honors per-object cache control, and browsers always revalidate live objects. Whether Cloudflare keeps an edge copy of a live object is `LIVE_EDGE_MAX_AGE` (`0` means none); every live write purges that key's cache tag. Client Workers bind `CdnObjects`; see `docs/connect-a-worker.md`.
+- Bindings are `CDN_BUCKET`, `CDN_ANALYTICS` (Workers Analytics Engine), `UPLOAD_PASSWORD`, `APP_TOKENS`, `GITHUB_TOKEN`, `GITHUB_ALLOWED_REPOS`, `ENVIRONMENT`, `PUBLIC_ORIGIN`, `ADMIN_ORIGIN`, `LIVE_EDGE_MAX_AGE`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ADMIN_OWNERS`, `CF_ZONE_ID`, `CF_ACCOUNT_ID`, `CF_ANALYTICS_TOKEN`, and optional `R2_ANALYTICS_COUNTERS`.
+- `/admin` and `/admin/api/*` are isolated on `ADMIN_ORIGIN` (`https://cdn-admin.designxdevelop.com` in production; same-origin when `ENVIRONMENT=development` or `ADMIN_ORIGIN` is unset). Public assets are never served on the admin origin, and `/admin/api/*` is refused on the public origin. Every admin request must pass `verifyAccess` (`src/services/access.js`), writes must pass the Origin and `X-DXD-Admin` check, and no bucket token may ever be sent to the browser or read from a URL. The one exception is a new app token, shown once to the owner who creates it. See `docs/admin-panel.md`.
+- Versions (`_cdn/versions/`), the activity log (`_cdn/activity/`) and panel-made app tokens (`_cdn/tokens/`) live in the bucket under the reserved `_cdn/` prefix. Write them only through `src/services/history.js` and `src/services/tokens.js`; a nightly cron (`scheduled` in `src/index.js`) expires the first two. Whole-bucket listings must jump past `_cdn/` via `listNonReservedObjects` (`src/utils/r2.js`) because `'_'` sorts before `'a'`.
+- Public asset telemetry writes to Workers Analytics Engine (`CDN_ANALYTICS` via `src/services/analytics.js`) with zero R2 write cost. Legacy R2 counters (`_cdn/analytics/`, `analytics/`) are still read for compatibility and only written when `R2_ANALYTICS_COUNTERS=true` or `CDN_ANALYTICS` is unbound.
+- Keep Objects API semantics in `docs/api-objects.md`: public GET honors stored Content-Type and per-object cache control, existing immutable objects cannot be overwritten (even by a mutable PUT), and browsers always revalidate live objects. Whether Cloudflare keeps an edge copy of a live object is `LIVE_EDGE_MAX_AGE` (`0` means none); every live write purges that key's cache tag. Client Workers bind `CdnObjects`; see `docs/connect-a-worker.md`.
 - Enforce token prefix and operation scopes in `src/services/objects.js`, never in a handler, so the HTTP API and the `CdnObjects` RPC entrypoint cannot drift apart.
-- `api/`, `admin/`, `_cdn/`, and `analytics/` are reserved platform prefixes: not writable through the Objects API, not served on the public path.
+- `api/`, `admin/`, `_cdn/`, `analytics/`, and `gh/` (plus exact top-level roots like `admin`, `api`, `_cdn`, `convert`, `speed-test`) are reserved platform prefixes: not writable through the Objects API, never served on the public path (including percent-encoded or `/gh/` paths).
 - The GitHub proxy lives under `/gh/`. Every other public path is an R2 object key, and nothing may infer a route from the shape of a key.
 
 ## Local verification

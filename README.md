@@ -29,34 +29,39 @@ A hybrid CDN using Cloudflare Workers and R2 storage. Supports file upload/brows
 
 ```
 src/
-  index.js              # Main entry point, request routing
+  index.js              # Main entry point, origin isolation & route table
   routing.js            # Public path routing (/gh/ prefix vs R2 object key)
   config/
-    constants.js        # Content types, preview types, GitHub config, cache policies
+    constants.js        # Content types, streamable types, reserved keys, cache policies
   handlers/
-    api.js              # /api/files, /api/file-stats, …
     admin.js            # /admin panel and /admin/api/* (Cloudflare Access)
-    objects-api.js      # PUT|GET /api/objects (HTTP adapter)
-    responses.js        # R2 and GitHub response handling
-    streaming.js        # MP4 streaming support
-    upload.js           # File upload handling
+    api.js              # Legacy operator routes (/api/files, /api/file-stats, …)
+    objects-api.js      # PUT|GET|HEAD|DELETE /api/objects & /api/objects/list
+    responses.js        # GitHub proxy response handling
+    streaming.js        # RFC 9110 Range streaming for video/audio
   services/
+    access.js           # Cloudflare Access JWT verification + JWKS caching
+    analytics.js        # Workers Analytics Engine telemetry + SQL/R2 stats
     cdn-objects.js      # CdnObjects WorkerEntrypoint (service binding)
-    github.js           # GitHub API integration
+    github.js           # GitHub API integration + optional repo allowlist
+    history.js          # Versions, activity log, nightly pruning
     minification.js     # Basic JS/CSS minification
-    objects.js          # R2 put/get + scope enforcement (no HTTP statuses)
-    scopes.js           # APP_TOKENS parsing, token → {app, prefixes, ops}
+    objects.js          # R2 put/get/move/restore/list + scope enforcement
+    scopes.js           # APP_TOKENS + panel token scope resolution
+    tokens.js           # Admin panel app token minting/listing/revocation
+    traffic.js          # Cloudflare GraphQL Analytics integration
   templates/
-    browse.js           # Browse page HTML templates
-    pages.js            # Special pages (speed-test, convert)
-    upload.js           # Upload page HTML templates
+    pages.js            # Special tool pages (/convert, /speed-test) with nonce CSP
+    html/
+      admin.html        # Admin panel UI
+      portal.html       # GitHub/JSDelivr URL converter
+      speed-test.html   # CDN speed comparison tool
   utils/
     cache.js            # Public GET Cache-Control / ETag / 304 / cache tags
-    compression.js      # Gzip compression utilities
-    cors.js             # CORS handling utilities
-    files.js            # File operations, fuzzy search, analytics
+    cors.js             # CORS headers & preflight utilities
+    files.js            # Fuzzy search, legacy R2 counter read/write, listing
     purge.js            # Purge-on-write for Workers Caching
-    r2.js               # Key fallback + conditional GET
+    r2.js               # Key fallback, conditional GET, O(1) reserved-skip listing
 packages/
   client/               # @dxd/cdn TypeScript client
 ```
@@ -236,14 +241,9 @@ Examples:
 
 ### Reserved prefixes
 
-`api/`, `_cdn/`, and `analytics/` belong to the platform: writes are rejected and
-the public path returns `404`. Request counters live at
-`_cdn/analytics/{key}.json`, which no token can write. Matching is per path
-segment, so `analytics-dashboard/prod/a.js` is an ordinary key.
+`api/`, `admin/`, `_cdn/`, `analytics/`, and `gh/` (plus exact top-level roots like `admin`, `api`, `_cdn`, `convert`, `speed-test`) belong to the platform: writes are rejected and the public path returns `404` (including percent-encoded and `/gh/` paths). Matching is per path segment, so `analytics-dashboard/prod/a.js` is an ordinary key.
 
-Counters are approximate. They are a read-modify-write on an R2 object, so
-simultaneous requests can lose an increment, and a Workers Caching hit does not
-run the Worker at all. Each counted request costs one extra R2 read and write.
+Public asset serves are recorded to **Cloudflare Workers Analytics Engine** (`CDN_ANALYTICS` binding, dataset `dxd_cdn_requests`) with zero R2 write cost. Historical R2 counters under `_cdn/analytics/` and `analytics/` remain readable.
 
 ### Caching Strategy
 

@@ -8,8 +8,13 @@ describe('joinKey', () => {
     );
   });
 
-  it('rejects traversal', () => {
+  it('rejects traversal, query/hash chars, and reserved prefixes while allowing double-dot filenames', () => {
     expect(() => joinKey('a', '..', 'b')).toThrow(/Invalid/);
+    expect(() => joinKey('a', '.', 'b')).toThrow(/Invalid/);
+    expect(() => joinKey('a', 'file?v=1')).toThrow(/Invalid/);
+    expect(() => joinKey('_cdn', 'tokens', 'x.json')).toThrow(/Reserved/);
+    expect(() => joinKey('admin')).toThrow(/Reserved/);
+    expect(joinKey('acme', 'site', 'prod', 'a..b.js')).toBe('acme/site/prod/a..b.js');
   });
 });
 
@@ -43,9 +48,12 @@ describe('publicUrl', () => {
     );
   });
 
-  it('omits query when no bust', () => {
+  it('omits query when no bust and encodes special path characters', () => {
     expect(publicUrl('https://cdn.example.com/', '/a/b.json')).toBe(
       'https://cdn.example.com/a/b.json',
+    );
+    expect(publicUrl('https://cdn.example.com', 'acme/My File.js')).toBe(
+      'https://cdn.example.com/acme/My%20File.js',
     );
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DxdCdnClient } from './client.js';
+import { DxdCdnClient, DxdCdnError } from './client.js';
 import { IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL } from './keys.js';
 
 describe('publishHashedAsset', () => {
@@ -320,5 +320,126 @@ describe('publishHashedAsset idempotency', () => {
     });
 
     expect(result.reusedExistingSnapshot).toBe(false);
+  });
+
+  it('rejects equal-length snapshot collision when sha256 differs', async () => {
+    const fetchImpl = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      if ((init?.method || 'GET') === 'PUT') {
+        return new Response(JSON.stringify({ error: 'Object exists', code: 'EXISTS' }), { status: 409 });
+      }
+      return new Response(
+        JSON.stringify({
+          key: 'studio/w/v1.json',
+          size: '{"v":2}'.length,
+          etag: '"e"',
+          uploaded: '2026-01-01T00:00:00.000Z',
+          contentType: 'application/json',
+          cacheControl: IMMUTABLE_CACHE_CONTROL,
+          sha256: '0'.repeat(64),
+          url: 'https://cdn.designxdevelop.com/studio/w/v1.json',
+        }),
+        { status: 200 },
+      );
+    });
+
+    const cdn = new DxdCdnClient({
+      origin: 'https://cdn.designxdevelop.com',
+      token: 'dxd_studio_abc',
+      fetch: fetchImpl as unknown as typeof fetch,
+      retries: 0,
+    });
+
+    await expect(
+      cdn.publishVersioned({
+        prefix: 'studio/w',
+        version: 1,
+        body: '{"v":2}',
+        contentType: 'application/json',
+        immutableCacheControl: IMMUTABLE_CACHE_CONTROL,
+        mutableCacheControl: MUTABLE_CACHE_CONTROL,
+      }),
+    ).rejects.toThrow(/already exists with different content/);
+  });
+});
+
+describe('DxdCdnClient extras: headObject, getObjectBytes, DxdCdnError, retries', () => {
+  it('headObject parses metadata headers and returns null on 404', async () => {
+    const fetchImpl = vi.fn(async (url: string | URL) => {
+      if (String(url).includes('missing')) return new Response(null, { status: 404 });
+      return new Response(null, {
+        status: 200,
+        headers: {
+          ETag: '"abc"',
+          'Last-Modified': 'Thu, 01 Jan 2026 00:00:00 GMT',
+          'X-DXD-Object-Key': 'heard/a.js',
+          'X-DXD-Object-Size': '42',
+          'X-DXD-Content-Type': 'application/javascript',
+          'X-DXD-Cache-Control': MUTABLE_CACHE_CONTROL,
+          'X-DXD-SHA256': 'f'.repeat(64),
+        },
+      });
+    });
+
+    const cdn = new DxdCdnClient({
+      origin: 'https://cdn.designxdevelop.com',
+      token: 'dxd_heard_abc',
+      fetch: fetchImpl as unknown as typeof fetch,
+    });
+
+    expect(await cdn.headObject('heard/missing.js')).toBeNull();
+    expect(await cdn.headObject('heard/a.js')).toEqual({
+      key: 'heard/a.js',
+      size: 42,
+      etag: '"abc"',
+      lastModified: 'Thu, 01 Jan 2026 00:00:00 GMT',
+      contentType: 'application/javascript',
+      cacheControl: MUTABLE_CACHE_CONTROL,
+      sha256: 'f'.repeat(64),
+    });
+  });
+
+  it('getObjectBytes preserves raw binary bytes', async () => {
+    const binary = new Uint8Array([0, 1, 2, 255, 254, 128]);
+    const fetchImpl = vi.fn(
+      async () => new Response(binary, { status: 200, headers: { 'Content-Type': 'image/png' } }),
+    );
+    const cdn = new DxdCdnClient({
+      origin: 'https://cdn.designxdevelop.com',
+      token: 'dxd_heard_abc',
+      fetch: fetchImpl as unknown as typeof fetch,
+    });
+
+    const result = await cdn.getObjectBytes('heard/logo.png');
+    expect(result?.contentType).toBe('image/png');
+    expect([...(result?.bytes ?? [])]).toEqual([0, 1, 2, 255, 254, 128]);
+  });
+
+  it('throws DxdCdnError with status and code, and retries transient 503', async () => {
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls++;
+      if (calls === 1) return new Response(JSON.stringify({ error: 'Unavailable' }), { status: 503 });
+      return new Response(JSON.stringify({ error: 'Key is outside this token scope', code: 'FORBIDDEN', key: 'other/a.js' }), {
+        status: 403,
+      });
+    });
+
+    const cdn = new DxdCdnClient({
+      origin: 'https://cdn.designxdevelop.com',
+      token: 'dxd_heard_abc',
+      fetch: fetchImpl as unknown as typeof fetch,
+      retries: 1,
+    });
+
+    let caught: unknown;
+    try {
+      await cdn.getObjectMeta('other/a.js');
+    } catch (error) {
+      caught = error;
+    }
+    expect(calls).toBe(2);
+    expect(caught).toBeInstanceOf(DxdCdnError);
+    expect((caught as DxdCdnError).status).toBe(403);
+    expect((caught as DxdCdnError).code).toBe('FORBIDDEN');
   });
 });

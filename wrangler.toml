@@ -5,14 +5,23 @@ compatibility_date = "2026-08-15"
 compatibility_flags = ["nodejs_compat"]
 
 # Custom domain configuration
+# Public assets live on cdn.designxdevelop.com; the admin panel lives on its
+# own origin (cdn-admin.designxdevelop.com) so uploaded HTML/SVG assets can
+# never share an origin with Cloudflare Access cookies or /admin/api/*.
 routes = [
-    { pattern = "cdn.designxdevelop.com", custom_domain = true }
+    { pattern = "cdn.designxdevelop.com", custom_domain = true },
+    { pattern = "cdn-admin.designxdevelop.com", custom_domain = true }
 ]
 
 # R2 bucket configuration
 [[r2_buckets]]
 binding = "CDN_BUCKET"
 bucket_name = "dxd-cdn"
+
+# Workers Analytics Engine dataset for public asset request telemetry (zero R2 write cost).
+[[analytics_engine_datasets]]
+binding = "CDN_ANALYTICS"
+dataset = "dxd_cdn_requests"
 
 # Workers Caching. Immutable objects (hashed snapshots, /gh/ versioned files) get
 # a real edge copy and request collapsing. Live objects are governed by
@@ -24,6 +33,10 @@ enabled = true
 [vars]
 ENVIRONMENT = "production"
 PUBLIC_ORIGIN = "https://cdn.designxdevelop.com"
+# Dedicated origin for the admin panel. Leave empty (or ENVIRONMENT=development)
+# to serve /admin on the same origin during local dev. Add cdn-admin.designxdevelop.com
+# to the "DXD CDN admin" Access application so it shares ACCESS_AUD below.
+ADMIN_ORIGIN = "https://cdn-admin.designxdevelop.com"
 # Edge TTL for live objects, in seconds. A failed purge hides a publish for up
 # to this long, so this stays at 0 until purge-on-write is confirmed against
 # production. Confirmed 2026-10-05: Objects API PUT returns `purged: true` and a
@@ -33,7 +46,7 @@ LIVE_EDGE_MAX_AGE = 3600
 
 # Admin panel (/admin) sign-in, through Cloudflare Access. See docs/admin-panel.md.
 # None of these is a secret. With the first two empty the panel stays closed.
-# They match the Access application "DXD CDN admin" (cdn.designxdevelop.com/admin).
+# They match the Access application "DXD CDN admin" (cdn-admin.designxdevelop.com).
 # Team domain, e.g. "your-team.cloudflareaccess.com"
 ACCESS_TEAM_DOMAIN = "designxdevelop.cloudflareaccess.com"
 # The Access application's Audience (AUD) tag
@@ -42,10 +55,15 @@ ACCESS_AUD = "e53991ddb7dc3a115e5a43fea48b9edb4885051d022e2a4e609a349305e78616"
 # can sign in can browse and upload only.
 ADMIN_OWNERS = "austin@designxdevelop.com"
 
+# Optional comma-separated allowlist of GitHub repo names served by /gh/.
+# Strongly recommended whenever GITHUB_TOKEN has private `repo` scope.
+GITHUB_ALLOWED_REPOS = ""
+
 # Zone id for the Traffic view (Cloudflare dashboard > the domain > Overview >
-# API > Zone ID). Not a secret. Empty, or without the CF_ANALYTICS_TOKEN
-# secret, the panel shows traffic as not connected.
-CF_ZONE_ID = ""
+# API > Zone ID), and Account id for querying Workers Analytics Engine SQL.
+# Neither is a secret. Empty, or without CF_ANALYTICS_TOKEN, Traffic shows as not connected.
+CF_ZONE_ID = "526ab551a6868bff7bc786367d78f7bd"
+CF_ACCOUNT_ID = "443d20e37c03fd9af4ee799444a4569e"
 
 # Nightly clean-up of kept file versions (30 days) and the activity log (180 days).
 [triggers]
@@ -54,7 +72,7 @@ crons = ["23 9 * * *"]
 # Secrets (set via: wrangler secret put UPLOAD_PASSWORD)
 # UPLOAD_PASSWORD - Operator token for the HTTP APIs (Authorization: Bearer). Not used by /admin
 # APP_TOKENS - Optional scoped per-app tokens for the Objects API (the panel's Tokens tab needs no secret)
-# CF_ANALYTICS_TOKEN - Optional. API token with Zone > Analytics > Read, for the Traffic view
+# CF_ANALYTICS_TOKEN - Optional. API token with Zone > Analytics > Read (and Account > Account Analytics > Read for WAE SQL)
 
 [observability]
 enabled = true

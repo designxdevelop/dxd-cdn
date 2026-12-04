@@ -91,15 +91,9 @@ and no longer claims those keys.
 
 ### Reserved prefixes
 
-`api/`, `_cdn/`, and `analytics/` belong to the platform. Writes to them are
-`400 Invalid or missing key`, and the public path answers `404`, so platform
-bookkeeping can neither collide with an app's keys nor be forged or read by one.
-Prefixes match whole segments, so `analytics-dashboard/prod/a.js` is an ordinary
-key.
+`api/`, `admin/`, `_cdn/`, `analytics/`, and `gh/` (plus exact top-level roots like `admin`, `api`, `_cdn`, `convert`, `speed-test`) belong to the platform. Writes to them are `400 Invalid or missing key`, and the public path answers `404`, so platform bookkeeping can neither collide with an app's keys nor be forged or read by one. Prefixes match whole segments, so `analytics-dashboard/prod/a.js` is an ordinary key.
 
-Request counters live at `_cdn/analytics/{key}.json`. Counters written before the
-move, at `analytics/{key}.json`, are still read and are carried forward on the
-next request.
+Public asset telemetry is recorded to Workers Analytics Engine (`CDN_ANALYTICS`). Historical R2 counters at `_cdn/analytics/{key}.json` and `analytics/{key}.json` remain readable.
 
 ## PUT `/api/objects`
 

@@ -25,6 +25,9 @@ import {
 import { resolveScope } from '../services/scopes.js';
 import { getCorsHeaders } from '../utils/cors.js';
 
+/** Maximum chunked body buffered when no Content-Length header is provided. */
+const MAX_CHUNKED_BUFFER_BYTES = 25 * 1024 * 1024;
+
 function jsonHeaders() {
 	return {
 		'Content-Type': 'application/json',
@@ -48,10 +51,48 @@ function badRequest(message) {
 }
 
 function objectFailResponse(result) {
-	return new Response(JSON.stringify({ error: objectErrorMessage(result.code), key: result.key }), {
+	return new Response(JSON.stringify({ error: objectErrorMessage(result.code), code: result.code, key: result.key }), {
 		status: objectErrorStatus(result.code),
 		headers: jsonHeaders(),
 	});
+}
+
+/**
+ * Read a chunked request body up to `maxBytes` when `Content-Length` is missing.
+ * R2 requires a known length for `ReadableStream`, so small chunked payloads are
+ * buffered with an explicit cap while sized uploads stream directly to R2.
+ * @param {Request} request
+ * @param {number} maxBytes
+ * @returns {Promise<{ ok: true, body: Uint8Array } | { ok: false }>}
+ */
+async function readBoundedBody(request, maxBytes) {
+	if (!request.body) return { ok: true, body: new Uint8Array(0) };
+	const reader = request.body.getReader();
+	/** @type {Uint8Array[]} */
+	const chunks = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel();
+				return { ok: false };
+			}
+			chunks.push(value);
+		}
+	} catch (error) {
+		await reader.cancel().catch(() => {});
+		throw error;
+	}
+	const combined = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		combined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return { ok: true, body: combined };
 }
 
 /**
@@ -62,7 +103,7 @@ function objectFailResponse(result) {
  *   X-DXD-Object-Key: path/inside/bucket.json  (required)
  *   X-DXD-Cache-Control: optional Cache-Control for public GETs
  *   X-DXD-Overwrite: "true" (default) | "false"
- * Body: raw object bytes
+ * Body: raw object bytes (streamed directly to R2 when Content-Length is present)
  *
  * JSON alternate (X-DXD-Json-Envelope: true):
  *   { "key": "...", "body": "<string or base64>", "encoding": "utf8"|"base64", "cacheControl": "...", "contentType": "..." }
@@ -73,6 +114,7 @@ export async function handlePutObjectApi(request, env, url) {
 
 	const envelope = request.headers.get('X-DXD-Json-Envelope') === 'true';
 	let key;
+	/** @type {BodyInit} */
 	let body;
 	let contentType;
 	let cacheControl;
@@ -106,7 +148,25 @@ export async function handlePutObjectApi(request, env, url) {
 		contentType = request.headers.get('Content-Type') || undefined;
 		cacheControl = request.headers.get('X-DXD-Cache-Control') || undefined;
 		overwrite = request.headers.get('X-DXD-Overwrite') !== 'false';
-		body = await request.arrayBuffer();
+
+		const contentLengthHeader = request.headers.get('Content-Length');
+		const contentLength = contentLengthHeader !== null ? Number(contentLengthHeader) : NaN;
+		if (request.body && Number.isFinite(contentLength) && contentLength >= 0 && contentLength > 4 * 1024 * 1024) {
+			// Stream large known-length payloads straight to R2 without buffering in Worker RAM.
+			body = request.body;
+		} else if (request.body && Number.isFinite(contentLength) && contentLength >= 0) {
+			// Small payloads (<= 4 MiB) buffer cheaply so R2 receives a native SHA-256 checksum.
+			body = await request.arrayBuffer();
+		} else {
+			const bounded = await readBoundedBody(request, MAX_CHUNKED_BUFFER_BYTES);
+			if (!bounded.ok) {
+				return new Response(
+					JSON.stringify({ error: 'Payload too large without Content-Length header' }),
+					{ status: 413, headers: jsonHeaders() },
+				);
+			}
+			body = bounded.body;
+		}
 	}
 
 	const result = await storeObject(env, scope, {
@@ -118,7 +178,12 @@ export async function handlePutObjectApi(request, env, url) {
 		origin: url.origin,
 	});
 
-	if (!result.ok) return objectFailResponse(result);
+	if (!result.ok) {
+		if (body instanceof ReadableStream) {
+			await body.cancel().catch(() => {});
+		}
+		return objectFailResponse(result);
+	}
 
 	return new Response(JSON.stringify(result), {
 		status: 201,
@@ -145,6 +210,9 @@ export async function handleGetObjectApi(request, env, url) {
 			'Cache-Control': 'no-store',
 			...getCorsHeaders(),
 		});
+		if (Number.isFinite(result.object.size)) {
+			headers.set('Content-Length', String(result.object.size));
+		}
 		return new Response(result.object.body, { headers });
 	}
 
@@ -180,6 +248,7 @@ export async function handleHeadObjectApi(request, env, url) {
 	headers.set('X-DXD-Object-Size', String(result.size));
 	if (result.contentType) headers.set('X-DXD-Content-Type', result.contentType);
 	if (result.cacheControl) headers.set('X-DXD-Cache-Control', result.cacheControl);
+	if (result.sha256) headers.set('X-DXD-SHA256', result.sha256);
 
 	return new Response(null, { status: 200, headers });
 }

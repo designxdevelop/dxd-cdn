@@ -1,9 +1,16 @@
 /**
- * R2 key lookup and conditional GET helpers.
+ * R2 key lookup, conditional GET, and reserved-skipping listing helpers.
  */
 
+import { RESERVED_KEY_PREFIXES, isReservedKey } from '../config/constants.js';
+
+/** R2 returns at most 1000 keys per `list` call. */
+export const R2_LIST_PAGE_SIZE = 1000;
+
 /**
- * Keys to try for a public GET. Pathname is decoded; some objects were stored percent-encoded.
+ * Keys to try for a public GET. Pathname may still be percent-encoded, and some
+ * older objects were stored percent-encoded. Reserved keys are never returned as
+ * candidates, regardless of encoding.
  * @param {Request} request
  * @param {string} decodedPath
  * @returns {string[]}
@@ -11,7 +18,8 @@
 export function r2KeyCandidates(request, decodedPath) {
 	const keys = [];
 	const add = (key) => {
-		if (key && !keys.includes(key)) keys.push(key);
+		if (!key || isReservedKey(key) || keys.includes(key)) return;
+		keys.push(key);
 	};
 
 	add(decodedPath);
@@ -48,7 +56,7 @@ export function r2GetOptions(request) {
 /**
  * R2 returns an object without `body` when `onlyIf` preconditions fail.
  * @param {R2Object|R2ObjectBody|null|undefined} object
- * @returns {boolean}
+ * @returns {object is R2ObjectBody}
  */
 export function hasR2Body(object) {
 	return Boolean(object && 'body' in object);
@@ -56,7 +64,7 @@ export function hasR2Body(object) {
 
 /**
  * Map a failed R2 `onlyIf` GET to an HTTP status.
- * R2 omits the body for any failed condition; Cloudflare’s sample uses 412 for all of them.
+ * R2 omits the body for any failed condition; Cloudflare's sample uses 412 for all of them.
  * RFC 9110: If-None-Match / If-Modified-Since → 304; If-Match / If-Unmodified-Since → 412.
  * @param {Request} request
  * @returns {304|412}
@@ -95,4 +103,75 @@ export async function headR2Object(bucket, request, decodedPath) {
 		if (object) return { object, key };
 	}
 	return { object: null, key: decodedPath };
+}
+
+/**
+ * Upper bound for a reserved prefix ending in `/`, strictly greater than every
+ * key under `<prefix>` and strictly less than `<name>0` (so adjacent non-reserved
+ * keys are never skipped).
+ * @param {string} key
+ * @returns {string|null}
+ */
+export function reservedSkipCursor(key) {
+	const prefix = RESERVED_KEY_PREFIXES.find((reserved) => key.startsWith(reserved));
+	return prefix ? `${prefix}\uffff` : null;
+}
+
+/**
+ * Walk user-visible objects under `prefix` up to `maxPages` R2 list calls.
+ *
+ * When listing the whole bucket (`!prefix`), `_cdn/` sorts alphabetically BEFORE
+ * all lowercase client prefixes (`'_'` = 95 < `'a'` = 97). Rather than burning
+ * pages scanning thousands of `_cdn/activity/`, `_cdn/versions/`, and `_cdn/analytics/`
+ * objects, this jumps straight past any reserved subtree in O(1) via `startAfter`.
+ *
+ * @param {R2Bucket} bucket
+ * @param {{ prefix?: string, maxPages?: number, include?: Array<'httpMetadata'|'customMetadata'> }} [options]
+ * @returns {Promise<{ objects: R2Object[], scanned: number, truncated: boolean }>}
+ */
+export async function listNonReservedObjects(bucket, options = {}) {
+	const prefix = options.prefix || '';
+	const maxPages = options.maxPages ?? 20;
+	const include = options.include;
+
+	const objects = [];
+	let scanned = 0;
+	let cursor;
+	let startAfter;
+
+	for (let page = 0; page < maxPages; page++) {
+		/** @type {R2ListOptions} */
+		const listOptions = {
+			prefix: prefix || undefined,
+			limit: R2_LIST_PAGE_SIZE,
+		};
+		if (cursor) listOptions.cursor = cursor;
+		if (startAfter) listOptions.startAfter = startAfter;
+		if (include) listOptions.include = include;
+
+		const result = await bucket.list(listOptions);
+		scanned += result.objects.length;
+
+		for (const object of result.objects) {
+			if (!isReservedKey(object.key)) {
+				objects.push(object);
+			}
+		}
+
+		if (!result.truncated) {
+			return { objects, scanned, truncated: false };
+		}
+
+		const lastKey = result.objects[result.objects.length - 1]?.key || '';
+		const skipTo = !prefix && lastKey ? reservedSkipCursor(lastKey) : null;
+		if (skipTo) {
+			cursor = undefined;
+			startAfter = skipTo;
+		} else {
+			cursor = result.cursor;
+			startAfter = undefined;
+		}
+	}
+
+	return { objects, scanned, truncated: true };
 }

@@ -6,12 +6,16 @@
  * made it, and cannot be recovered afterwards. Deleting the object revokes the
  * token on the next request. `scopeForToken` (scopes.js) does the lookup.
  *
+ * Scope metadata is mirrored in `customMetadata` so `listTokens` answers in a
+ * single R2 `list` call instead of N+1 `get` calls (falling back to `get` for
+ * older objects written before `customMetadata` was stored).
+ *
  * Tokens in the `APP_TOKENS` secret keep working and are listed read-only;
  * changing those still takes `wrangler secret put`.
  */
 
-import { TOKENS_KEY_PREFIX } from '../config/constants.js';
-import { isReservedKey, normalizeObjectKey } from './objects.js';
+import { TOKENS_KEY_PREFIX, isReservedKey } from '../config/constants.js';
+import { normalizeObjectKey } from './objects.js';
 import { OBJECT_OPS, normalizeScope, parseAppTokens, sha256Hex } from './scopes.js';
 
 const APP_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -19,6 +23,7 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const MAX_PREFIXES = 10;
 const MAX_TOKENS_LISTED = 200;
 
+/** @param {Uint8Array} bytes */
 function base64Url(bytes) {
 	return btoa(String.fromCharCode(...bytes))
 		.replace(/\+/g, '-')
@@ -38,6 +43,32 @@ function normalizePrefix(value) {
 }
 
 /**
+ * Parse token metadata directly from R2 customMetadata when available.
+ * @param {string} id
+ * @param {Record<string, string>|undefined} meta
+ */
+function tokenFromMetadata(id, meta) {
+	if (!meta?.app || !meta?.prefixes || !meta?.ops) return null;
+	try {
+		const scope = normalizeScope({
+			app: meta.app,
+			prefixes: JSON.parse(meta.prefixes),
+			ops: JSON.parse(meta.ops),
+		});
+		if (!scope) return null;
+		return {
+			id,
+			...scope,
+			source: /** @type {'panel'} */ ('panel'),
+			createdAt: meta.createdAt || null,
+			createdBy: meta.createdBy || null,
+		};
+	} catch {
+		return null;
+	}
+}
+
+/**
  * @param {Object} env
  * @returns {Promise<Array<{ id: string, app: string, prefixes: string[], ops: string[], source: 'panel'|'config', createdAt: string|null, createdBy: string|null }>>}
  */
@@ -45,32 +76,55 @@ export async function listTokens(env) {
 	const fromConfig = parseAppTokens(env.APP_TOKENS).map(([digest, scope]) => ({
 		id: digest,
 		...scope,
-		source: 'config',
+		source: /** @type {'config'} */ ('config'),
 		createdAt: null,
 		createdBy: null,
 	}));
 
-	const listed = await env.CDN_BUCKET.list({ prefix: TOKENS_KEY_PREFIX, limit: MAX_TOKENS_LISTED });
-	const fromPanel = await Promise.all(
-		listed.objects.map(async (entry) => {
-			try {
-				const stored = await (await env.CDN_BUCKET.get(entry.key)).json();
-				const scope = normalizeScope(stored);
-				if (!scope) return null;
-				return {
-					id: entry.key.slice(TOKENS_KEY_PREFIX.length).replace(/\.json$/, ''),
-					...scope,
-					source: 'panel',
-					createdAt: typeof stored.createdAt === 'string' ? stored.createdAt : null,
-					createdBy: typeof stored.createdBy === 'string' ? stored.createdBy : null,
-				};
-			} catch {
-				return null;
-			}
-		}),
-	);
+	const listed = await env.CDN_BUCKET.list({
+		prefix: TOKENS_KEY_PREFIX,
+		limit: MAX_TOKENS_LISTED,
+		include: ['customMetadata'],
+	});
 
-	return [...fromPanel.filter(Boolean), ...fromConfig].sort((a, b) => a.app.localeCompare(b.app));
+	const fromPanel = [];
+	const legacyEntries = [];
+	for (const entry of listed.objects) {
+		const id = entry.key.slice(TOKENS_KEY_PREFIX.length).replace(/\.json$/, '');
+		const fast = tokenFromMetadata(id, entry.customMetadata);
+		if (fast) {
+			fromPanel.push(fast);
+		} else {
+			legacyEntries.push({ id, key: entry.key });
+		}
+	}
+
+	// Fallback for token objects written before customMetadata was mirrored.
+	if (legacyEntries.length) {
+		const loaded = await Promise.all(
+			legacyEntries.map(async ({ id, key }) => {
+				try {
+					const obj = await env.CDN_BUCKET.get(key);
+					if (!obj) return null;
+					const stored = await obj.json();
+					const scope = normalizeScope(stored);
+					if (!scope) return null;
+					return {
+						id,
+						...scope,
+						source: /** @type {'panel'} */ ('panel'),
+						createdAt: typeof stored.createdAt === 'string' ? stored.createdAt : null,
+						createdBy: typeof stored.createdBy === 'string' ? stored.createdBy : null,
+					};
+				} catch {
+					return null;
+				}
+			}),
+		);
+		for (const item of loaded) if (item) fromPanel.push(item);
+	}
+
+	return [...fromPanel, ...fromConfig].sort((a, b) => a.app.localeCompare(b.app));
 }
 
 /**
@@ -88,14 +142,32 @@ export async function mintToken(env, input, createdBy) {
 	const prefixes = rawPrefixes.map(normalizePrefix);
 	if (prefixes.some((prefix) => !prefix)) return { ok: false, error: 'One of the folders is not a valid path.' };
 
-	const ops = Array.isArray(input?.ops) ? OBJECT_OPS.filter((op) => input.ops.includes(op)) : [];
+	const rawOps = Array.isArray(input?.ops) ? input.ops : [];
+	const ops = OBJECT_OPS.filter((op) => rawOps.includes(op));
 	if (!ops.length) return { ok: false, error: 'Pick at least one permission.' };
 
 	const token = `dxd_${app}_${base64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
 	const id = await sha256Hex(token);
-	const scope = { app, prefixes: [...new Set(prefixes)], ops };
-	await env.CDN_BUCKET.put(`${TOKENS_KEY_PREFIX}${id}.json`, JSON.stringify({ ...scope, createdAt: new Date().toISOString(), createdBy }), {
+	const uniquePrefixes = [...new Set(/** @type {string[]} */ (prefixes))];
+	const scope = { app, prefixes: uniquePrefixes, ops };
+	const createdAt = new Date().toISOString();
+
+	const prefixesJson = JSON.stringify(uniquePrefixes);
+	/** @type {Record<string, string>|undefined} */
+	const customMetadata =
+		prefixesJson.length <= 1200
+			? {
+					app,
+					prefixes: prefixesJson,
+					ops: JSON.stringify(ops),
+					createdAt,
+					createdBy: String(createdBy || '').slice(0, 200),
+				}
+			: undefined;
+
+	await env.CDN_BUCKET.put(`${TOKENS_KEY_PREFIX}${id}.json`, JSON.stringify({ ...scope, createdAt, createdBy }), {
 		httpMetadata: { contentType: 'application/json' },
+		customMetadata,
 	});
 	return { ok: true, token, id, ...scope };
 }
