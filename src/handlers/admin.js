@@ -69,12 +69,13 @@ function json(body, status = 200) {
 }
 
 function messagePage(status, title, detail) {
-	const html = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DXD CDN Admin</title><body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></body></html>`;
+	const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+	const html = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#06080f"><title>DXD CDN — Admin</title><style nonce="${nonce}">body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse 60% 35% at 50% -10%,rgba(56,189,248,.1),transparent 70%),#06080f;color:#d3dce6;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}main{max-width:460px;width:100%;background:#0d1117;border:1px solid rgba(139,148,158,.2);border-top:2px solid #38bdf8;border-radius:10px;padding:24px}h1{margin:0 0 10px;font-size:18px;color:#d3dce6}p{margin:0;color:#a1adbb}</style><body><main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></main></body></html>`;
 	return new Response(html, {
 		status,
 		headers: {
 			'Content-Type': 'text/html; charset=utf-8',
-			'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+			'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${nonce}'; frame-ancestors 'none'`,
 			...SECURITY_HEADERS,
 		},
 	});
