@@ -151,6 +151,8 @@ export const TOKENS_KEY_PREFIX = '_cdn/tokens/';
 export const LEGACY_ANALYTICS_KEY_PREFIX = 'analytics/';
 
 export const DEFAULT_GITHUB_OWNER = 'austin-thesing';
+// Tried when a repo or file is not under the default owner. Only its public files are served.
+export const FALLBACK_GITHUB_OWNER = 'designxdevelop';
 export const GITHUB_CACHE_TTL = 300000; // 5 minutes in milliseconds
 
 /** Public origin used in RPC/service-binding responses (HTTP handlers use the request origin). */

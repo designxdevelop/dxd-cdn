@@ -1,4 +1,4 @@
-import { DEFAULT_GITHUB_OWNER, GITHUB_CACHE_TTL, fileExtension } from '../config/constants.js';
+import { DEFAULT_GITHUB_OWNER, FALLBACK_GITHUB_OWNER, GITHUB_CACHE_TTL, fileExtension } from '../config/constants.js';
 import { minifyContent } from './minification.js';
 
 const GITHUB_CACHE = new Map();
@@ -53,36 +53,18 @@ export function isValidGithubProxyTarget(repo, version, filePath) {
 }
 
 /**
- * Fetch from GitHub, with `GITHUB_TOKEN` when there is one. GitHub refuses any repo
- * the token cannot see, public ones included, so a refusal is tried once more
- * without it. That request can only reach public files.
+ * Follow GitHub redirects without dropping Authorization on cross-origin hops.
  * @param {string} url
  * @param {Object} env
  * @returns {Promise<Response>}
  */
 export async function fetchGithub(url, env) {
-	const token = env?.GITHUB_TOKEN;
-	const response = await followGithubRedirects(url, token);
-	if (!token || response.status < 400 || response.status >= 500) return response;
-
-	console.warn('GitHub refused GITHUB_TOKEN, retrying without it:', { url, status: response.status });
-	await response.body?.cancel();
-	return followGithubRedirects(url);
-}
-
-/**
- * Follow GitHub redirects without dropping Authorization on cross-origin hops.
- * @param {string} url
- * @param {string} [token]
- * @returns {Promise<Response>}
- */
-async function followGithubRedirects(url, token) {
 	/** @type {Record<string, string>} */
 	const headers = {
 		'User-Agent': 'DXD-CDN',
 	};
-	if (token) {
-		headers.Authorization = `token ${token}`;
+	if (env?.GITHUB_TOKEN) {
+		headers.Authorization = `token ${env.GITHUB_TOKEN}`;
 	}
 
 	let current = url;
@@ -114,9 +96,25 @@ async function followGithubRedirects(url, token) {
 	}
 }
 
+/**
+ * Fetch from the default owner, then from the fallback owner if GitHub has nothing there.
+ * @param {(owner: string) => string} urlFor
+ * @param {Object} env
+ * @param {Object} [fallbackEnv] - Environment for the fallback owner; without a
+ *   `GITHUB_TOKEN` in it, only public content can come back
+ * @returns {Promise<Response>}
+ */
+async function fetchFromOwners(urlFor, env, fallbackEnv = env) {
+	const response = await fetchGithub(urlFor(DEFAULT_GITHUB_OWNER), env);
+	if (response.status !== 404) return response;
+
+	await response.body?.cancel();
+	return fetchGithub(urlFor(FALLBACK_GITHUB_OWNER), fallbackEnv);
+}
+
 export async function getCommit(repo, commit, env) {
-	const response = await fetchGithub(
-		`https://api.github.com/repos/${DEFAULT_GITHUB_OWNER}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(commit)}`,
+	const response = await fetchFromOwners(
+		(owner) => `https://api.github.com/repos/${owner}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(commit)}`,
 		env,
 	);
 
@@ -132,7 +130,7 @@ export async function getCommit(repo, commit, env) {
 }
 
 export async function getLatestRelease(repo, env) {
-	const cacheKey = `${DEFAULT_GITHUB_OWNER}/${repo}`;
+	const cacheKey = repo;
 	const now = Date.now();
 
 	if (GITHUB_CACHE.has(cacheKey)) {
@@ -143,8 +141,8 @@ export async function getLatestRelease(repo, env) {
 		GITHUB_CACHE.delete(cacheKey);
 	}
 
-	const response = await fetchGithub(
-		`https://api.github.com/repos/${DEFAULT_GITHUB_OWNER}/${encodeURIComponent(repo)}/releases/latest`,
+	const response = await fetchFromOwners(
+		(owner) => `https://api.github.com/repos/${owner}/${encodeURIComponent(repo)}/releases/latest`,
 		env,
 	);
 
@@ -188,9 +186,13 @@ export async function getFileFromGitHub(repo, version, filePath, env, shouldMini
 	}
 
 	const ref = isCommit ? targetVersion : `v${targetVersion}`;
-	const rawUrl = `https://raw.githubusercontent.com/${DEFAULT_GITHUB_OWNER}/${encodeURIComponent(repo)}/${encodeURIComponent(ref)}/${filePath}`;
 
-	const response = await fetchGithub(rawUrl, env);
+	// No token for the fallback owner: its private files must never be served from here.
+	const response = await fetchFromOwners(
+		(owner) => `https://raw.githubusercontent.com/${owner}/${encodeURIComponent(repo)}/${encodeURIComponent(ref)}/${filePath}`,
+		env,
+		{},
+	);
 
 	if (!response.ok) {
 		throw new Error(`Failed to fetch file from GitHub (${response.status})`);

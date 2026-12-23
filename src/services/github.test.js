@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { fetchGithub, isAllowedGithubHost, isAllowedGithubRepo, isValidGithubProxyTarget } from './github.js';
+import { fetchGithub, getFileFromGitHub, isAllowedGithubHost, isAllowedGithubRepo, isValidGithubProxyTarget } from './github.js';
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -82,40 +82,52 @@ describe('fetchGithub', () => {
 		await fetchGithub('https://raw.githubusercontent.com/owner/repo/main/file.js', {});
 		expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
 	});
+});
 
-	test.each([401, 403, 404])('retries a %i without the token, for public repos the token cannot see', async (status) => {
-		vi.spyOn(console, 'warn').mockImplementation(() => {});
-		const fetchMock = vi
-			.fn()
-			.mockImplementation(async (_url, init) =>
-				init.headers.Authorization ? new Response('refused', { status }) : new Response('ok'),
-			);
-		vi.stubGlobal('fetch', fetchMock);
+describe('owner fallback', () => {
+	/** Answers for the URLs given and 404s everything else, recording each request's token. */
+	function stubGithub(files) {
+		const requests = [];
+		vi.stubGlobal('fetch', async (url, init) => {
+			requests.push([url, init.headers.Authorization]);
+			return url in files ? new Response(files[url]) : new Response('404: Not Found', { status: 404 });
+		});
+		return requests;
+	}
+	const raw = (owner, repo) => `https://raw.githubusercontent.com/${owner}/${repo}/v1.0/a.js`;
+	const env = { GITHUB_TOKEN: 'secret' };
 
-		const response = await fetchGithub('https://raw.githubusercontent.com/owner/new-repo/main/file.js', { GITHUB_TOKEN: 'secret' });
-		expect(await response.text()).toBe('ok');
-		expect(fetchMock.mock.calls.map(([, init]) => init.headers.Authorization)).toEqual(['token secret', undefined]);
+	test('serves the default owner first', async () => {
+		const requests = stubGithub({ [raw('austin-thesing', 'one')]: 'mine', [raw('designxdevelop', 'one')]: 'org' });
+		expect(await getFileFromGitHub('one', 'v1.0', 'a.js', env)).toBe('mine');
+		expect(requests).toEqual([[raw('austin-thesing', 'one'), 'token secret']]);
 	});
 
-	test('returns the 404 when the file is missing, after one retry at most', async () => {
-		vi.spyOn(console, 'warn').mockImplementation(() => {});
-		const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 404 }));
-		vi.stubGlobal('fetch', fetchMock);
-
-		expect((await fetchGithub('https://raw.githubusercontent.com/o/r/main/no.js', { GITHUB_TOKEN: 'secret' })).status).toBe(404);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-
-		fetchMock.mockClear();
-		expect((await fetchGithub('https://raw.githubusercontent.com/o/r/main/no.js', {})).status).toBe(404);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+	test('falls back to the organization, never sending the token for its files', async () => {
+		const requests = stubGithub({ [raw('designxdevelop', 'two')]: 'org' });
+		expect(await getFileFromGitHub('two', 'v1.0', 'a.js', env)).toBe('org');
+		expect(requests).toEqual([
+			[raw('austin-thesing', 'two'), 'token secret'],
+			[raw('designxdevelop', 'two'), undefined],
+		]);
 	});
 
-	test('does not retry a GitHub outage', async () => {
+	test('resolves latest from the organization', async () => {
+		stubGithub({
+			'https://api.github.com/repos/designxdevelop/three/releases/latest': '{"tag_name":"v1.0"}',
+			[raw('designxdevelop', 'three')]: 'org',
+		});
+		expect(await getFileFromGitHub('three', 'latest', 'a.js', env)).toBe('org');
+	});
+
+	test('fails when neither owner has it, and does not fall back on an outage', async () => {
+		stubGithub({});
+		await expect(getFileFromGitHub('four', 'v1.0', 'a.js', env)).rejects.toThrow('(404)');
+
 		const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 503 }));
 		vi.stubGlobal('fetch', fetchMock);
-
-		expect((await fetchGithub('https://api.github.com/repos/o/r', { GITHUB_TOKEN: 'secret' })).status).toBe(503);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await expect(getFileFromGitHub('four', 'v1.0', 'a.js', env)).rejects.toThrow('(503)');
+		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 });
 
