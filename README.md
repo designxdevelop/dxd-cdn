@@ -45,7 +45,7 @@ src/
     cdn-objects.js      # CdnObjects WorkerEntrypoint (service binding)
     github.js           # GitHub API integration + optional repo allowlist
     history.js          # Versions, activity log, nightly pruning
-    minification.js     # Basic JS/CSS minification
+    minification.js     # JS/CSS minification (Terser, css-tree)
     objects.js          # R2 put/get/move/restore/list + scope enforcement
     scopes.js           # APP_TOKENS + panel token scope resolution
     tokens.js           # Admin panel app token minting/listing/revocation
@@ -265,7 +265,7 @@ See [docs/api-objects.md](docs/api-objects.md) and [docs/connect-a-worker.md](do
 
 ## Limitations
 
-- Minification only supported for JS and CSS files (basic, Workers-compatible)
+- Minification only supported for JS and CSS files, up to 1 MB; larger files, or JS that does not parse, are served unminified
 - R2 storage limits based on your Cloudflare plan
 - GitHub API rate limits apply when fetching new files
 - Private repos require `repo` scope GitHub token

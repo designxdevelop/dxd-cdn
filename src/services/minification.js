@@ -1,77 +1,57 @@
 /**
- * Minification service for DXD CDN
+ * Minification for the GitHub proxy (`/gh/.../app.min.js`, `.min.css`).
  *
- * Note: Full minification with terser/clean-css requires Node.js runtime.
- * In Cloudflare Workers environment, we use basic minification techniques.
+ * Both libraries parse the source instead of pattern-matching it, and both are
+ * plain JavaScript that runs inside a Worker. Minifying is an optimization, so
+ * anything that cannot be minified is served as written.
  */
 
+import { generate, parse } from 'css-tree';
+import { minify as minifyJs } from 'terser';
+
 /**
- * Basic JS minification (removes comments and extra whitespace)
- * @param {string} content - JavaScript content
- * @returns {string} Minified content
+ * Largest source to minify, in characters. Terser's syntax tree is many times
+ * the size of its input, and running out of the isolate's 128 MB cannot be caught.
  */
-function basicJsMinify(content) {
-	return (
-		content
-			// Remove single-line comments (but not URLs with //)
-			.replace(/(?<!:)\/\/.*$/gm, '')
-			// Remove multi-line comments
-			.replace(/\/\*[\s\S]*?\*\//g, '')
-			// Remove leading/trailing whitespace from lines
-			.split('\n')
-			.map((line) => line.trim())
-			.filter((line) => line.length > 0)
-			.join('\n')
-			// Reduce multiple newlines to single
-			.replace(/\n{2,}/g, '\n')
-	);
+export const MAX_MINIFY_LENGTH = 1024 * 1024;
+
+/**
+ * Top-level names are kept (Terser's default), since other scripts may use them.
+ * @param {string} content
+ * @returns {Promise<string>}
+ */
+async function minifyJavaScript(content) {
+	const { code } = await minifyJs(content);
+	return code ?? content;
 }
 
 /**
- * Basic CSS minification (removes comments and extra whitespace)
- * @param {string} content - CSS content
- * @returns {string} Minified content
+ * Drops comments and whitespace without rewriting or merging rules. css-tree
+ * keeps syntax it does not understand as written.
+ * @param {string} content
+ * @returns {string}
  */
-function basicCssMinify(content) {
-	return (
-		content
-			// Remove comments
-			.replace(/\/\*[\s\S]*?\*\//g, '')
-			// Remove whitespace around selectors and properties
-			.replace(/\s*{\s*/g, '{')
-			.replace(/\s*}\s*/g, '}')
-			.replace(/\s*:\s*/g, ':')
-			.replace(/\s*;\s*/g, ';')
-			.replace(/\s*,\s*/g, ',')
-			// Remove newlines and extra spaces
-			.replace(/\s+/g, ' ')
-			.trim()
-	);
+function minifyCss(content) {
+	return generate(parse(content));
 }
 
 /**
  * Minify content based on file extension
  * @param {string} content - File content
  * @param {string} extension - File extension (js, css)
- * @returns {Promise<string>} Minified content
+ * @returns {Promise<string>} Minified content, or the original if it cannot be minified
  */
 export async function minifyContent(content, extension) {
-	switch (extension) {
-		case 'js':
-			try {
-				return basicJsMinify(content);
-			} catch (error) {
-				console.error('JS minification failed:', error);
-				return content;
-			}
-		case 'css':
-			try {
-				return basicCssMinify(content);
-			} catch (error) {
-				console.error('CSS minification failed:', error);
-				return content;
-			}
-		default:
-			return content;
+	if (content.length > MAX_MINIFY_LENGTH) return content;
+
+	try {
+		if (extension === 'js') return await minifyJavaScript(content);
+		if (extension === 'css') return minifyCss(content);
+	} catch (error) {
+		console.error('Minification failed, serving the original:', {
+			extension,
+			error: error instanceof Error ? error.message : String(error),
+		});
 	}
+	return content;
 }
