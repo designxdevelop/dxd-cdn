@@ -53,9 +53,9 @@ export function isValidGithubProxyTarget(repo, version, filePath) {
 }
 
 /**
- * Fetch from GitHub, with `GITHUB_TOKEN` when there is one. GitHub answers 404 for
- * any repo the token cannot see, public ones included, so a 404 is tried once more
- * without it.
+ * Fetch from GitHub, with `GITHUB_TOKEN` when there is one. GitHub refuses any repo
+ * the token cannot see, public ones included, so a refusal is tried once more
+ * without it. That request can only reach public files.
  * @param {string} url
  * @param {Object} env
  * @returns {Promise<Response>}
@@ -63,8 +63,9 @@ export function isValidGithubProxyTarget(repo, version, filePath) {
 export async function fetchGithub(url, env) {
 	const token = env?.GITHUB_TOKEN;
 	const response = await followGithubRedirects(url, token);
-	if (!token || response.status !== 404) return response;
+	if (!token || response.status < 400 || response.status >= 500) return response;
 
+	console.warn('GitHub refused GITHUB_TOKEN, retrying without it:', { url, status: response.status });
 	await response.body?.cancel();
 	return followGithubRedirects(url);
 }
@@ -192,7 +193,7 @@ export async function getFileFromGitHub(repo, version, filePath, env, shouldMini
 	const response = await fetchGithub(rawUrl, env);
 
 	if (!response.ok) {
-		throw new Error('Failed to fetch file from GitHub');
+		throw new Error(`Failed to fetch file from GitHub (${response.status})`);
 	}
 
 	const content = await response.text();

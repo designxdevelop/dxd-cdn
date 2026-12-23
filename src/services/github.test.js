@@ -83,11 +83,12 @@ describe('fetchGithub', () => {
 		expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
 	});
 
-	test('retries a 404 without the token, for public repos the token cannot see', async () => {
+	test.each([401, 403, 404])('retries a %i without the token, for public repos the token cannot see', async (status) => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const fetchMock = vi
 			.fn()
 			.mockImplementation(async (_url, init) =>
-				init.headers.Authorization ? new Response('404: Not Found', { status: 404 }) : new Response('ok'),
+				init.headers.Authorization ? new Response('refused', { status }) : new Response('ok'),
 			);
 		vi.stubGlobal('fetch', fetchMock);
 
@@ -97,6 +98,7 @@ describe('fetchGithub', () => {
 	});
 
 	test('returns the 404 when the file is missing, after one retry at most', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 404 }));
 		vi.stubGlobal('fetch', fetchMock);
 
@@ -108,11 +110,11 @@ describe('fetchGithub', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 
-	test('does not retry other failures without the token', async () => {
-		const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 403 }));
+	test('does not retry a GitHub outage', async () => {
+		const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 503 }));
 		vi.stubGlobal('fetch', fetchMock);
 
-		expect((await fetchGithub('https://api.github.com/repos/o/r', { GITHUB_TOKEN: 'secret' })).status).toBe(403);
+		expect((await fetchGithub('https://api.github.com/repos/o/r', { GITHUB_TOKEN: 'secret' })).status).toBe(503);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });
