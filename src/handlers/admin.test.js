@@ -99,6 +99,24 @@ describe('who gets into /admin', () => {
 		expect(html).not.toContain('DEV_FIXTURES');
 	});
 
+	test('the fonts the page asks for load, only for someone signed in', async () => {
+		const response = await admin('/admin');
+		expect(response.headers.get('Content-Security-Policy')).toContain("font-src 'self'");
+		const urls = [...new Set([...(await response.text()).matchAll(/\/admin\/fonts\/[\w.-]+/g)].map(([url]) => url))];
+		expect(urls).toHaveLength(2);
+		for (const url of urls) {
+			const font = await admin(url);
+			expect(font.status).toBe(200);
+			expect(font.headers.get('Content-Type')).toBe('font/woff2');
+			expect(font.headers.get('Cache-Control')).toContain('private');
+			expect(new TextDecoder().decode((await font.arrayBuffer()).slice(0, 4))).toBe('wOF2');
+			const refused = await admin(url, { token: '' });
+			expect(refused.status).toBe(401);
+			await refused.text();
+		}
+		expect((await admin('/admin/fonts/other.woff2')).status).toBe(404);
+	});
+
 	test('no assertion is refused, and the operator password does not help', async () => {
 		expect((await admin('/admin', { token: '' })).status).toBe(401);
 		expect((await admin(`/admin?password=${env.UPLOAD_PASSWORD}`, { token: '' })).status).toBe(401);

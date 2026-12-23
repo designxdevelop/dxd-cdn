@@ -29,6 +29,8 @@ import {
 import { ALL_PREFIXES, OBJECT_OPS } from '../services/scopes.js';
 import { listTokens, mintToken, revokeToken } from '../services/tokens.js';
 import { loadTraffic, requestedPaths } from '../services/traffic.js';
+import geistFont from '../templates/fonts/geist.woff2';
+import jetbrainsMonoFont from '../templates/fonts/jetbrains-mono.woff2';
 import adminDevFixtures from '../templates/html/admin-dev-fixtures.html';
 import adminHtml from '../templates/html/admin.html';
 import { MAX_LIST_PAGES } from '../utils/files.js';
@@ -43,6 +45,12 @@ const PREVIEW_BYTES = 64 * 1024;
 
 /** Counter objects read per usage page. Stays under the 50-subrequest floor. */
 const USAGE_PAGE_SIZE = 40;
+
+/** The page's typefaces (both OFL, see src/templates/fonts/LICENSE.txt). */
+const FONTS = new Map([
+	['/admin/fonts/geist.woff2', geistFont],
+	['/admin/fonts/jetbrains-mono.woff2', jetbrainsMonoFont],
+]);
 
 const SECURITY_HEADERS = {
 	'Cache-Control': 'private, no-store',
@@ -71,7 +79,7 @@ function json(body, status = 200) {
 
 function messagePage(status, title, detail) {
 	const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
-	const html = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#06080f"><title>DXD CDN — Admin</title><style nonce="${nonce}">body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse 60% 35% at 50% -10%,rgba(56,189,248,.1),transparent 70%),#06080f;color:#d3dce6;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}main{max-width:460px;width:100%;background:#0d1117;border:1px solid rgba(139,148,158,.2);border-top:2px solid #38bdf8;border-radius:10px;padding:24px}h1{margin:0 0 10px;font-size:18px;color:#d3dce6}p{margin:0;color:#a1adbb}</style><body><main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></main></body></html>`;
+	const html = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#090909"><title>DXD CDN — Admin</title><style nonce="${nonce}">body{margin:0;min-height:100vh;box-sizing:border-box;padding:clamp(24px,6vw,72px);background:#090909;color:#c3c6c9;font:16px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}svg{display:block;width:40px;height:32px}h1{margin:clamp(48px,12vh,120px) 0 20px;max-width:14ch;font-size:clamp(40px,7vw,80px);font-weight:500;line-height:1.04;letter-spacing:-.05em;color:#f5f5f3;text-wrap:balance}p{margin:0;max-width:56ch;padding-top:20px;border-top:1px solid #34373c}</style><body><svg viewBox="0 0 40 32" fill="#fa5025" role="img" aria-label="Design X Develop"><path d="M0 0H5C14.4 0 18.8 6.5 18.8 16S14.4 32 5 32H0L11.5 16Z"/><path d="M0 0H5C14.4 0 18.8 6.5 18.8 16S14.4 32 5 32H0L11.5 16Z" transform="translate(40 0) scale(-1 1)"/></svg><main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></main></body></html>`;
 	return new Response(html, {
 		status,
 		headers: {
@@ -128,6 +136,7 @@ function page(env, url) {
 		"default-src 'none'",
 		`script-src 'nonce-${nonce}'`,
 		`style-src 'nonce-${nonce}'`,
+		"font-src 'self'",
 		`img-src ${mediaSources}`,
 		`media-src ${mediaSources}`,
 		"connect-src 'self'",
@@ -325,6 +334,14 @@ export async function handleAdmin(request, env, url) {
 	const { identity } = access;
 
 	if (!isApi) {
+		const font = FONTS.get(url.pathname);
+		if (font && request.method === 'GET') {
+			// `private` keeps it out of the shared edge cache, which sits in front of the sign-in check.
+			// A changed font needs a new file name: browsers keep this one for a year.
+			return new Response(font, {
+				headers: { ...SECURITY_HEADERS, 'Content-Type': 'font/woff2', 'Cache-Control': 'private, max-age=31536000, immutable' },
+			});
+		}
 		if (url.pathname !== '/admin' && url.pathname !== '/admin/') return messagePage(404, 'Not found', 'There is no admin page here.');
 		if (request.method !== 'GET' && request.method !== 'HEAD') return messagePage(405, 'Method not allowed', '');
 		return page(env, url);

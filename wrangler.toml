@@ -13,6 +13,12 @@ routes = [
     { pattern = "cdn-admin.designxdevelop.com", custom_domain = true }
 ]
 
+# The admin panel's fonts, imported as bytes and served behind its sign-in.
+[[rules]]
+type = "Data"
+globs = ["**/*.woff2"]
+fallthrough = true
+
 # R2 bucket configuration
 [[r2_buckets]]
 binding = "CDN_BUCKET"

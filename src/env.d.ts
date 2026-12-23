@@ -3,6 +3,11 @@ declare module '*.html' {
 	export default html;
 }
 
+declare module '*.woff2' {
+	const font: ArrayBuffer;
+	export default font;
+}
+
 declare module 'cloudflare:workers' {
 	export class WorkerEntrypoint<Env = Record<string, any>> {
 		protected readonly ctx: ExecutionContext;

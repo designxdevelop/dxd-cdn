@@ -19,6 +19,9 @@ hostname.
   first 64 KB of text files in the detail view.
 - **Bulk actions.** Tick files (or the header box for all shown) to copy every
   URL, purge them from the edge, or delete them.
+- **Hold to delete.** Delete and Revoke act only after the button has been held
+  for about a second, by pointer or with Enter or Space. Letting go early
+  cancels. Screen readers, which cannot hold a button, press it twice instead.
 - **Copy as.** The URL, or a ready-made tag for the file type: a script,
   stylesheet, image, video or audio tag, or an `@font-face` rule.
 - **Rename or move.** Copies to the new path with the same metadata and removes
