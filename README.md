@@ -222,7 +222,7 @@ unless you override `ORIGIN`.
 | `APP_TOKENS` | No | JSON of scoped per-app tokens keyed by `sha256(token)`. Without it, only the operator token works |
 | `CF_ZONE_ID` | For Traffic | Zone id, for the admin panel's Traffic view |
 | `CF_ANALYTICS_TOKEN` | For Traffic | Secret. API token with Zone → Analytics → Read only |
-| `GITHUB_TOKEN` | For GitHub proxy | GitHub Personal Access Token |
+| `GITHUB_TOKEN` | For GitHub proxy | GitHub token for release and commit lookups; never used to fetch files, so private repos are not served |
 | `ENVIRONMENT` | No | Set to "production" in prod |
 | `PUBLIC_ORIGIN` | No | Public origin in RPC/service-binding URLs (HTTP handlers use the request origin). Production: `https://cdn.designxdevelop.com` |
 | `LIVE_EDGE_MAX_AGE` | No | Seconds Cloudflare may cache a live object. `0` (default) means no edge copy |

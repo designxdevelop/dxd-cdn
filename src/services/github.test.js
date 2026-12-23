@@ -100,14 +100,14 @@ describe('owner fallback', () => {
 	test('serves the default owner first', async () => {
 		const requests = stubGithub({ [raw('austin-thesing', 'one')]: 'mine', [raw('designxdevelop', 'one')]: 'org' });
 		expect(await getFileFromGitHub('one', 'v1.0', 'a.js', env)).toBe('mine');
-		expect(requests).toEqual([[raw('austin-thesing', 'one'), 'token secret']]);
+		expect(requests).toEqual([[raw('austin-thesing', 'one'), undefined]]);
 	});
 
-	test('falls back to the organization, never sending the token for its files', async () => {
+	test('falls back to the organization', async () => {
 		const requests = stubGithub({ [raw('designxdevelop', 'two')]: 'org' });
 		expect(await getFileFromGitHub('two', 'v1.0', 'a.js', env)).toBe('org');
 		expect(requests).toEqual([
-			[raw('austin-thesing', 'two'), 'token secret'],
+			[raw('austin-thesing', 'two'), undefined],
 			[raw('designxdevelop', 'two'), undefined],
 		]);
 	});
@@ -118,6 +118,26 @@ describe('owner fallback', () => {
 			[raw('designxdevelop', 'three')]: 'org',
 		});
 		expect(await getFileFromGitHub('three', 'latest', 'a.js', env)).toBe('org');
+	});
+
+	test('uses the token to look up a private repo, but never to read its files', async () => {
+		const sha = 'a'.repeat(40);
+		const requests = [];
+		// GitHub's behavior for a private repo: everything 404s without the token.
+		vi.stubGlobal('fetch', async (url, init) => {
+			const token = init.headers.Authorization;
+			requests.push([new URL(url).hostname, token]);
+			if (!token) return new Response('404: Not Found', { status: 404 });
+			return new Response(url.includes('/commits/') ? JSON.stringify({ sha }) : '{"tag_name":"v1.0"}');
+		});
+
+		for (const version of [sha, 'v1.0', 'latest']) {
+			await expect(getFileFromGitHub('private', version, 'a.js', env)).rejects.toThrow('(404)');
+		}
+		const fileRequests = requests.filter(([host]) => host === 'raw.githubusercontent.com');
+		expect(fileRequests).toHaveLength(6);
+		expect(fileRequests.every(([, token]) => token === undefined)).toBe(true);
+		expect(requests).toContainEqual(['api.github.com', 'token secret']);
 	});
 
 	test('fails when neither owner has it, and does not fall back on an outage', async () => {

@@ -21,7 +21,7 @@ export function isAllowedGithubHost(hostname) {
 
 /**
  * Check optional `GITHUB_ALLOWED_REPOS` allowlist (comma-separated repo names).
- * Empty/unset keeps backwards compatibility; set it whenever `GITHUB_TOKEN` has private `repo` scope.
+ * Empty/unset allows every repo; private ones still 404, since files are fetched without `GITHUB_TOKEN`.
  * @param {string} repo
  * @param {Object} env
  * @returns {boolean}
@@ -99,17 +99,15 @@ export async function fetchGithub(url, env) {
 /**
  * Fetch from the default owner, then from the fallback owner if GitHub has nothing there.
  * @param {(owner: string) => string} urlFor
- * @param {Object} env
- * @param {Object} [fallbackEnv] - Environment for the fallback owner; without a
- *   `GITHUB_TOKEN` in it, only public content can come back
+ * @param {Object} env - Without a `GITHUB_TOKEN` in it, only public content can come back
  * @returns {Promise<Response>}
  */
-async function fetchFromOwners(urlFor, env, fallbackEnv = env) {
+async function fetchFromOwners(urlFor, env) {
 	const response = await fetchGithub(urlFor(DEFAULT_GITHUB_OWNER), env);
 	if (response.status !== 404) return response;
 
 	await response.body?.cancel();
-	return fetchGithub(urlFor(FALLBACK_GITHUB_OWNER), fallbackEnv);
+	return fetchGithub(urlFor(FALLBACK_GITHUB_OWNER), env);
 }
 
 export async function getCommit(repo, commit, env) {
@@ -187,10 +185,10 @@ export async function getFileFromGitHub(repo, version, filePath, env, shouldMini
 
 	const ref = isCommit ? targetVersion : `v${targetVersion}`;
 
-	// No token for the fallback owner: its private files must never be served from here.
+	// No token: anyone can call this route, so it must never be able to read a private repo.
+	// Release and commit lookups keep it, for GitHub's higher API rate limit.
 	const response = await fetchFromOwners(
 		(owner) => `https://raw.githubusercontent.com/${owner}/${encodeURIComponent(repo)}/${encodeURIComponent(ref)}/${filePath}`,
-		env,
 		{},
 	);
 

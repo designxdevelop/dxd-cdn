@@ -62,7 +62,9 @@ ACCESS_AUD = "e53991ddb7dc3a115e5a43fea48b9edb4885051d022e2a4e609a349305e78616"
 ADMIN_OWNERS = "austin@designxdevelop.com"
 
 # Optional comma-separated allowlist of GitHub repo names served by /gh/.
-# Strongly recommended whenever GITHUB_TOKEN has private `repo` scope.
+# Empty allows every public repo. Private repos are never served: files are
+# fetched without GITHUB_TOKEN. To serve one private file, upload it to the
+# bucket at repo/version/file, which /gh/ checks first.
 GITHUB_ALLOWED_REPOS = ""
 
 # Zone id for the Traffic view (Cloudflare dashboard > the domain > Overview >

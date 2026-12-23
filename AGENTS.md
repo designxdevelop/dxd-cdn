@@ -20,7 +20,7 @@ Cloudflare Worker CDN for uploads, browsing, GitHub proxying, and direct R2 serv
 - Keep Objects API semantics in `docs/api-objects.md`: public GET honors stored Content-Type and per-object cache control, existing immutable objects cannot be overwritten (even by a mutable PUT), and browsers always revalidate live objects. Whether Cloudflare keeps an edge copy of a live object is `LIVE_EDGE_MAX_AGE` (`0` means none); every live write purges that key's cache tag. Client Workers bind `CdnObjects`; see `docs/connect-a-worker.md`.
 - Enforce token prefix and operation scopes in `src/services/objects.js`, never in a handler, so the HTTP API and the `CdnObjects` RPC entrypoint cannot drift apart.
 - `api/`, `admin/`, `_cdn/`, `analytics/`, and `gh/` (plus exact top-level roots like `admin`, `api`, `_cdn`, `convert`, `speed-test`) are reserved platform prefixes: not writable through the Objects API, never served on the public path (including percent-encoded or `/gh/` paths).
-- The GitHub proxy lives under `/gh/`. Every other public path is an R2 object key, and nothing may infer a route from the shape of a key.
+- The GitHub proxy lives under `/gh/` and serves public repos only: `GITHUB_TOKEN` is for release and commit lookups, never for fetching files. Every other public path is an R2 object key, and nothing may infer a route from the shape of a key.
 
 ## Local verification
 
