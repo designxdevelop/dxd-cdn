@@ -82,6 +82,39 @@ describe('fetchGithub', () => {
 		await fetchGithub('https://raw.githubusercontent.com/owner/repo/main/file.js', {});
 		expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
 	});
+
+	test('retries a 404 without the token, for public repos the token cannot see', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockImplementation(async (_url, init) =>
+				init.headers.Authorization ? new Response('404: Not Found', { status: 404 }) : new Response('ok'),
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const response = await fetchGithub('https://raw.githubusercontent.com/owner/new-repo/main/file.js', { GITHUB_TOKEN: 'secret' });
+		expect(await response.text()).toBe('ok');
+		expect(fetchMock.mock.calls.map(([, init]) => init.headers.Authorization)).toEqual(['token secret', undefined]);
+	});
+
+	test('returns the 404 when the file is missing, after one retry at most', async () => {
+		const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 404 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		expect((await fetchGithub('https://raw.githubusercontent.com/o/r/main/no.js', { GITHUB_TOKEN: 'secret' })).status).toBe(404);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+
+		fetchMock.mockClear();
+		expect((await fetchGithub('https://raw.githubusercontent.com/o/r/main/no.js', {})).status).toBe(404);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	test('does not retry other failures without the token', async () => {
+		const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 403 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		expect((await fetchGithub('https://api.github.com/repos/o/r', { GITHUB_TOKEN: 'secret' })).status).toBe(403);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe('GitHub proxy allowlist & validation', () => {

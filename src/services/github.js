@@ -53,18 +53,35 @@ export function isValidGithubProxyTarget(repo, version, filePath) {
 }
 
 /**
- * Follow GitHub redirects without dropping Authorization on cross-origin hops.
+ * Fetch from GitHub, with `GITHUB_TOKEN` when there is one. GitHub answers 404 for
+ * any repo the token cannot see, public ones included, so a 404 is tried once more
+ * without it.
  * @param {string} url
  * @param {Object} env
  * @returns {Promise<Response>}
  */
 export async function fetchGithub(url, env) {
+	const token = env?.GITHUB_TOKEN;
+	const response = await followGithubRedirects(url, token);
+	if (!token || response.status !== 404) return response;
+
+	await response.body?.cancel();
+	return followGithubRedirects(url);
+}
+
+/**
+ * Follow GitHub redirects without dropping Authorization on cross-origin hops.
+ * @param {string} url
+ * @param {string} [token]
+ * @returns {Promise<Response>}
+ */
+async function followGithubRedirects(url, token) {
 	/** @type {Record<string, string>} */
 	const headers = {
 		'User-Agent': 'DXD-CDN',
 	};
-	if (env?.GITHUB_TOKEN) {
-		headers.Authorization = `token ${env.GITHUB_TOKEN}`;
+	if (token) {
+		headers.Authorization = `token ${token}`;
 	}
 
 	let current = url;
