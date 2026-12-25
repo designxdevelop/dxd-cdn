@@ -14,13 +14,17 @@
  */
 
 import {
+	cancelUpload,
+	finishUpload,
 	listObjects,
 	loadObjectBody,
 	loadObjectMeta,
 	objectErrorMessage,
 	objectErrorStatus,
 	removeObject,
+	startUpload,
 	storeObject,
+	storePart,
 } from '../services/objects.js';
 import { resolveScope } from '../services/scopes.js';
 import { getCorsHeaders } from '../utils/cors.js';
@@ -189,6 +193,47 @@ export async function handlePutObjectApi(request, env, url) {
 		status: 201,
 		headers: jsonHeaders(),
 	});
+}
+
+/**
+ * A file over 100 MB, in parts. The admin panel uses it as well.
+ *   POST   ?key=                      starts, returns `uploadId` and `partBytes`
+ *   PUT    ?key=&uploadId=&part=1     one part: raw bytes, returns `partNumber` and `etag`
+ *   POST   ?key=&uploadId=            finishes, body `{ "parts": [{ partNumber, etag }] }`
+ *   DELETE ?key=&uploadId=            gives up
+ * @param {Request} request
+ * @param {Object} env
+ * @param {URL} url
+ * @param {import('../services/scopes.js').Scope} scope
+ * @param {{ contentType?: string, cacheControl?: string, overwrite?: boolean, origin?: string }} options
+ */
+export async function runUpload(request, env, url, scope, options) {
+	const key = url.searchParams.get('key') || '';
+	const uploadId = url.searchParams.get('uploadId') || '';
+	if (request.method === 'DELETE') return cancelUpload(env, scope, key, uploadId);
+	if (request.method === 'PUT') {
+		// Streamed to R2, which has to know the length.
+		const body = Number(request.headers.get('Content-Length')) > 0 ? request.body : null;
+		if (!body) return { ok: false, code: 'BAD_UPLOAD', key };
+		return storePart(env, scope, { key, uploadId, part: Number(url.searchParams.get('part')), body });
+	}
+	if (!uploadId) return startUpload(env, scope, { key, ...options });
+	const sent = await request.json().catch(() => null);
+	return finishUpload(env, scope, { key, uploadId, parts: sent?.parts, ...options });
+}
+
+/** POST | PUT | DELETE /api/objects/upload, with the headers of PUT /api/objects on both POSTs. */
+export async function handleUploadApi(request, env, url) {
+	const scope = await resolveScope(request, url, env);
+	if (!scope) return unauthorized();
+	const result = await runUpload(request, env, url, scope, {
+		contentType: url.searchParams.has('uploadId') ? undefined : request.headers.get('Content-Type') || undefined,
+		cacheControl: request.headers.get('X-DXD-Cache-Control') || undefined,
+		overwrite: request.headers.get('X-DXD-Overwrite') !== 'false',
+		origin: url.origin,
+	});
+	if (!result.ok) return objectFailResponse(result);
+	return new Response(JSON.stringify(result), { status: request.method === 'POST' ? 201 : 200, headers: jsonHeaders() });
 }
 
 /**

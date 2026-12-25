@@ -3059,6 +3059,32 @@
 
 			/* ---------- Upload ---------- */
 
+			// Cloudflare takes at most 100 MB in one request.
+			const PART_BYTES = 90 * 1024 * 1024;
+
+			async function sendParts(file, query, headers, status) {
+				const { uploadId } = await api('upload?' + query, { method: 'POST', headers });
+				query.set('uploadId', uploadId);
+				try {
+					const parts = [];
+					for (let at = 0; at < file.size; at += PART_BYTES) {
+						status.textContent = 'Uploading, ' + Math.round((at / file.size) * 100) + '%';
+						const part = 'upload?' + query + '&part=' + (parts.length + 1);
+						const body = file.slice(at, at + PART_BYTES);
+						const { partNumber, etag } = await api(part, { method: 'PUT', body }).catch((error) => {
+							// One more try for a lost connection. The server's own refusals are final.
+							if (error.status) throw error;
+							return api(part, { method: 'PUT', body });
+						});
+						parts.push({ partNumber, etag });
+					}
+					await api('upload?' + query, { method: 'POST', body: JSON.stringify({ parts }) });
+				} catch (error) {
+					await api('upload?' + query, { method: 'DELETE' }).catch(() => {});
+					throw error;
+				}
+			}
+
 			async function send(file, key, item, overwrite) {
 				const status = item.querySelector('.status');
 				status.className = 'status dim';
@@ -3068,7 +3094,8 @@
 				if ($('upload-immutable').checked) query.set('cache', 'immutable');
 				try {
 					const headers = file.type ? { 'Content-Type': file.type } : {};
-					await api('objects?' + query, { method: 'PUT', body: file, headers });
+					if (file.size > PART_BYTES) await sendParts(file, query, headers, status);
+					else await api('objects?' + query, { method: 'PUT', body: file, headers });
 					status.className = 'status good';
 					status.textContent = overwrite ? 'Replaced' : 'Uploaded';
 					return true;
