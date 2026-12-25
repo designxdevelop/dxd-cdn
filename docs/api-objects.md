@@ -182,6 +182,22 @@ live pointer (`reusedExistingSnapshot: true`). A snapshot that exists with
 
 Objects already stored as `immutable` (old PUT default, rclone) stay sticky in R2 until you overwrite them. Republish live keys after deploying this Worker. Browsers that already cached a URL as `immutable` will not revalidate — use a new hashed/versioned URL or purge for those clients.
 
+## Files over 100 MB: `/api/objects/upload`
+
+Cloudflare refuses a request body over 100 MB, so a bigger file goes up in
+parts of up to 90 MB. Every part but the last has the same size, at least
+5 MiB. R2 joins them, and the file can be up to about 900 GB.
+
+| Request | What it does |
+| --- | --- |
+| `POST ?key=` | Starts. Takes the headers of `PUT /api/objects`. Returns `uploadId` and `partBytes` |
+| `PUT ?key=&uploadId=&part=1` | One part, raw bytes with a `Content-Length`. Returns `partNumber` and `etag` |
+| `POST ?key=&uploadId=` | Finishes, with `{ "parts": [{ "partNumber": 1, "etag": "…" }] }`. Send the same `X-DXD-*` headers as at the start |
+| `DELETE ?key=&uploadId=` | Gives up. An upload nobody finishes goes away after a week |
+
+The old file stays live until the upload is finished. It needs the `put`
+operation, like a plain `PUT`. The admin panel does this by itself.
+
 ## GET `/api/objects?key=…&as=meta|body`
 
 Authenticated inspect/pull. Needs the `get` op. Browsers and embeds should use the public URL instead:

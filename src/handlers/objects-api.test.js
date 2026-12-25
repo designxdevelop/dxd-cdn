@@ -411,3 +411,66 @@ describe('CdnObjects RPC shares the scope rules', () => {
 		expect(await cdn.deleteObject('acme/site/prod/rpc.json')).toBe(true);
 	});
 });
+
+describe('/api/objects/upload', () => {
+	const MB = 1024 * 1024;
+	const upload = (method, query, { token = HEARD_TOKEN, body, headers = {} } = {}) =>
+		SELF.fetch(`https://cdn.designxdevelop.com/api/objects/upload?${new URLSearchParams(query)}`, {
+			method,
+			headers: { Authorization: `Bearer ${token}`, ...headers },
+			body,
+		});
+
+	test('a file in parts is one file, and replaces a live one', async () => {
+		const key = 'heard/app/setup.exe';
+		await putObject(HEARD_TOKEN, key, 'old');
+		const started = await upload('POST', { key }, { headers: { 'Content-Type': 'application/x-msdownload' } });
+		expect(started.status).toBe(201);
+		const { uploadId } = await started.json();
+
+		const parts = [];
+		for (const [index, body] of [new Uint8Array(5 * MB).fill(1), new Uint8Array(7).fill(2)].entries()) {
+			const sent = await upload('PUT', { key, uploadId, part: String(index + 1) }, { body });
+			expect(sent.status).toBe(200);
+			const { partNumber, etag } = await sent.json();
+			parts.push({ partNumber, etag });
+		}
+		expect(await (await env.CDN_BUCKET.get(key)).text()).toBe('old');
+
+		const finished = await upload('POST', { key, uploadId }, { body: JSON.stringify({ parts }) });
+		expect(finished.status).toBe(201);
+		expect(await finished.json()).toMatchObject({ url: `https://cdn.designxdevelop.com/${key}`, size: 5 * MB + 7 });
+
+		const served = await SELF.fetch(`https://cdn.designxdevelop.com/${key}`);
+		expect(served.headers.get('Content-Type')).toBe('application/x-msdownload');
+		const bytes = new Uint8Array(await served.arrayBuffer());
+		expect([bytes.length, bytes[5 * MB - 1], bytes[5 * MB]]).toEqual([5 * MB + 7, 1, 2]);
+	});
+
+	test('it keeps to the token scope and to what is already there', async () => {
+		expect((await upload('POST', { key: 'acme/a.zip' })).status).toBe(403);
+		expect((await upload('POST', { key: 'heard/a.zip' }, { token: READONLY_TOKEN })).status).toBe(403);
+		expect((await upload('POST', { key: 'heard/a.zip' }, { token: 'nobody' })).status).toBe(401);
+
+		const headers = { 'X-DXD-Overwrite': 'false' };
+		const key = 'heard/a.zip';
+		const { uploadId } = await (await upload('POST', { key }, { headers })).json();
+		const { partNumber, etag } = await (await upload('PUT', { key, uploadId, part: '1' }, { body: 'new' })).json();
+		// Another key cannot take the upload over, and somebody else was faster.
+		expect((await upload('PUT', { key: 'acme/a.zip', uploadId, part: '2' }, { body: 'x' })).status).toBe(403);
+		await putObject(HEARD_TOKEN, key, 'faster');
+		const finish = { headers, body: JSON.stringify({ parts: [{ partNumber, etag }] }) };
+		expect((await upload('POST', { key, uploadId }, finish)).status).toBe(409);
+		expect((await upload('DELETE', { key, uploadId })).status).toBe(200);
+		expect(await (await env.CDN_BUCKET.get(key)).text()).toBe('faster');
+	});
+
+	test('mistakes are the caller’s', async () => {
+		const key = 'heard/b.zip';
+		const { uploadId } = await (await upload('POST', { key })).json();
+		expect((await upload('PUT', { key, uploadId, part: '0' }, { body: 'x' })).status).toBe(400);
+		expect((await upload('POST', { key, uploadId }, { body: '{}' })).status).toBe(400);
+		expect((await upload('POST', { key, uploadId }, { body: JSON.stringify({ parts: [{ partNumber: 1, etag: 'no' }] }) })).status).toBe(400);
+		expect(await env.CDN_BUCKET.head(key)).toBeNull();
+	});
+});

@@ -7,6 +7,7 @@
  * identity is the credential, and the Worker acts on the bucket for them.
  */
 
+import { runUpload } from './objects-api.js';
 import {
 	ANALYTICS_KEY_PREFIX,
 	IMMUTABLE_CACHE_CONTROL,
@@ -430,6 +431,18 @@ export async function handleAdmin(request, env, url) {
 
 	if (route === 'objects' && request.method === 'PUT') {
 		return upload(request, env, url, identity);
+	}
+
+	// A file too big for one request.
+	if (route === 'upload' && ['POST', 'PUT', 'DELETE'].includes(request.method)) {
+		const result = await runUpload(request, env, url, scopeFor(identity), {
+			contentType: url.searchParams.has('uploadId') ? undefined : request.headers.get('Content-Type') || undefined,
+			cacheControl: url.searchParams.get('cache') === 'immutable' ? IMMUTABLE_CACHE_CONTROL : MUTABLE_CACHE_CONTROL,
+			overwrite: url.searchParams.get('overwrite') === 'true',
+			origin: assetOrigin,
+		});
+		if (!result.ok) return objectFail(result);
+		return json(result, request.method === 'POST' ? 201 : 200);
 	}
 
 	if (route === 'objects' && request.method === 'DELETE') {

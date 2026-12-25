@@ -26,6 +26,7 @@ import {
 	handleHeadObjectApi,
 	handleListObjectsApi,
 	handlePutObjectApi,
+	handleUploadApi,
 } from './handlers/objects-api.js';
 import { handleGitHubResponse, handleR2Response } from './handlers/responses.js';
 import { attachmentDisposition, handleMediaStream } from './handlers/streaming.js';
@@ -72,6 +73,11 @@ const API_ROUTES = {
 		HEAD: handleHeadObjectApi,
 		PUT: handlePutObjectApi,
 		DELETE: handleDeleteObjectApi,
+	},
+	'/api/objects/upload': {
+		POST: handleUploadApi,
+		PUT: handleUploadApi,
+		DELETE: handleUploadApi,
 	},
 	'/api/objects/list': {
 		GET: handleListObjectsApi,

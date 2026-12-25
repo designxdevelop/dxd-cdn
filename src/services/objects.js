@@ -43,7 +43,7 @@ export function normalizeObjectKey(path) {
 }
 
 /**
- * @typedef {'INVALID_KEY'|'EXISTS'|'NOT_FOUND'|'INVALID_CACHE_CONTROL'|'FORBIDDEN'} ObjectErrorCode
+ * @typedef {'INVALID_KEY'|'EXISTS'|'NOT_FOUND'|'INVALID_CACHE_CONTROL'|'FORBIDDEN'|'BAD_UPLOAD'} ObjectErrorCode
  */
 
 /**
@@ -62,6 +62,8 @@ export function objectErrorMessage(code) {
 			return 'Invalid Cache-Control';
 		case 'FORBIDDEN':
 			return 'Key is outside this token scope';
+		case 'BAD_UPLOAD':
+			return 'Unknown upload, or a part that is missing, too small or out of range';
 		default:
 			return 'Object error';
 	}
@@ -76,6 +78,7 @@ export function objectErrorStatus(code) {
 		case 'INVALID_KEY':
 			return 400;
 		case 'INVALID_CACHE_CONTROL':
+		case 'BAD_UPLOAD':
 			return 400;
 		case 'FORBIDDEN':
 			return 403;
@@ -175,12 +178,13 @@ async function bodySha256(body) {
 }
 
 /**
+ * Whether this caller may write this key now, and how. Shared by a plain PUT and an upload in parts.
  * @param {Object} env
  * @param {import('./scopes.js').Scope} scope
- * @param {{ key: string, body: BodyInit, contentType?: string, cacheControl?: string, overwrite?: boolean, origin?: string }} input
- * @returns {Promise<{ ok: true, key: string, url: string, cacheControl: string, purged: boolean, sha256?: string|null } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ * @param {{ key: string, contentType?: string, cacheControl?: string, overwrite?: boolean }} input
+ * @returns {Promise<{ ok: true, key: string, httpMetadata: { contentType: string, cacheControl: string }, createOnly: boolean, existing: R2Object|null } | { ok: false, code: ObjectErrorCode, key?: string }>}
  */
-export async function storeObject(env, scope, input) {
+async function planWrite(env, scope, input) {
 	const key = normalizeObjectKey(input.key);
 	if (!key) return { ok: false, code: 'INVALID_KEY' };
 	if (!scopeAllows(scope, 'put', key)) return { ok: false, code: 'FORBIDDEN', key };
@@ -188,9 +192,7 @@ export async function storeObject(env, scope, input) {
 	const cache = resolveCacheControl(input.cacheControl);
 	if (!cache.ok) return { ok: false, code: 'INVALID_CACHE_CONTROL', key };
 
-	const contentType = contentTypeForKey(key, input.contentType);
 	const cacheControl = cache.cacheControl;
-	const origin = publicOrigin(env, input.origin);
 	const createOnly = cacheControl === IMMUTABLE_CACHE_CONTROL || input.overwrite === false;
 
 	const existing = typeof env.CDN_BUCKET.head === 'function' ? await env.CDN_BUCKET.head(key) : null;
@@ -200,18 +202,46 @@ export async function storeObject(env, scope, input) {
 			return { ok: false, code: 'EXISTS', key };
 		}
 	}
+	return { ok: true, key, httpMetadata: { contentType: contentTypeForKey(key, input.contentType), cacheControl }, createOnly, existing };
+}
+
+/**
+ * Purge and activity log after a write.
+ * @param {Object} env
+ * @param {import('./scopes.js').Scope} scope
+ * @param {string} key
+ * @param {string} cacheControl
+ * @param {boolean} createOnly
+ * @param {{ id: string|null }|null} previous
+ * @param {number|undefined} size
+ */
+async function afterWrite(env, scope, key, cacheControl, createOnly, previous, size) {
+	// Immutable keys are create-only, so nothing cached under them can go stale.
+	// Live keys can be republished, so the edge copy has to go.
+	const purge = createOnly ? { purged: false, reason: 'immutable' } : await purgeObjectKey(key);
+	console.log('object stored', { app: scope.app, key, cacheControl, purged: purge.purged, purgeReason: purge.reason });
+	await recordActivity(env, { actor: scope.app, action: previous ? 'replace' : 'upload', key, size, version: previous?.id });
+	return purge.purged;
+}
+
+/**
+ * @param {Object} env
+ * @param {import('./scopes.js').Scope} scope
+ * @param {{ key: string, body: BodyInit, contentType?: string, cacheControl?: string, overwrite?: boolean, origin?: string }} input
+ * @returns {Promise<{ ok: true, key: string, url: string, cacheControl: string, purged: boolean, sha256?: string|null } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ */
+export async function storeObject(env, scope, input) {
+	const plan = await planWrite(env, scope, input);
+	if (!plan.ok) return plan;
+	const { key, httpMetadata, createOnly, existing } = plan;
+	const { cacheControl } = httpMetadata;
 
 	// A live key that is about to be replaced keeps its outgoing copy.
 	const previous = !createOnly && existing ? await snapshotVersion(env, key, scope.app, 'replaced', { existing }) : null;
 
 	const digest = await bodySha256(input.body);
 	/** @type {R2PutOptions} */
-	const putOptions = {
-		httpMetadata: {
-			contentType,
-			cacheControl,
-		},
-	};
+	const putOptions = { httpMetadata };
 	if (digest) {
 		putOptions.sha256 = digest;
 	}
@@ -224,28 +254,128 @@ export async function storeObject(env, scope, input) {
 		return { ok: false, code: 'EXISTS', key };
 	}
 
-	// Immutable keys are create-only, so nothing cached under them can go stale.
-	// Live keys can be republished, so the edge copy has to go.
-	const purge = createOnly ? { purged: false, reason: 'immutable' } : await purgeObjectKey(key);
+	const purged = await afterWrite(env, scope, key, cacheControl, createOnly, previous, written?.size);
 	const sha256 = bytesToHex(written?.checksums?.sha256) || bytesToHex(digest || undefined);
-
-	console.log('object stored', { app: scope.app, key, cacheControl, purged: purge.purged, purgeReason: purge.reason });
-	await recordActivity(env, {
-		actor: scope.app,
-		action: previous ? 'replace' : 'upload',
-		key,
-		size: written?.size,
-		version: previous?.id,
-	});
 
 	return {
 		ok: true,
 		key,
-		url: `${origin}/${key}`,
+		url: `${publicOrigin(env, input.origin)}/${key}`,
 		cacheControl,
-		purged: purge.purged,
+		purged,
 		...(sha256 ? { sha256 } : {}),
 	};
+}
+
+/**
+ * Files over Cloudflare's 100 MB request limit arrive in parts, and R2 joins them.
+ * R2 wants every part but the last to be equally big, and at least 5 MiB.
+ */
+export const UPLOAD_PART_BYTES = 90 * 1024 * 1024;
+const MAX_UPLOAD_PARTS = 10_000;
+
+/**
+ * @param {Object} env
+ * @param {import('./scopes.js').Scope} scope
+ * @param {{ key: string, contentType?: string, cacheControl?: string, overwrite?: boolean }} input
+ * @returns {Promise<{ ok: true, key: string, uploadId: string, partBytes: number } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ */
+export async function startUpload(env, scope, input) {
+	const plan = await planWrite(env, scope, input);
+	if (!plan.ok) return plan;
+	const upload = await env.CDN_BUCKET.createMultipartUpload(plan.key, { httpMetadata: plan.httpMetadata });
+	return { ok: true, key: plan.key, uploadId: upload.uploadId, partBytes: UPLOAD_PART_BYTES };
+}
+
+/**
+ * An upload that was started, for a caller that may write its key. R2 only finds it under the key it was started with.
+ * @param {Object} env
+ * @param {import('./scopes.js').Scope} scope
+ * @param {string} rawKey
+ * @param {string} uploadId
+ * @returns {{ ok: true, key: string, upload: R2MultipartUpload } | { ok: false, code: ObjectErrorCode, key?: string }}
+ */
+function openUpload(env, scope, rawKey, uploadId) {
+	const key = normalizeObjectKey(rawKey);
+	if (!key) return { ok: false, code: 'INVALID_KEY' };
+	if (!scopeAllows(scope, 'put', key)) return { ok: false, code: 'FORBIDDEN', key };
+	if (!uploadId) return { ok: false, code: 'BAD_UPLOAD', key };
+	return { ok: true, key, upload: env.CDN_BUCKET.resumeMultipartUpload(key, uploadId) };
+}
+
+/**
+ * @param {Object} env
+ * @param {import('./scopes.js').Scope} scope
+ * @param {{ key: string, uploadId: string, part: number, body: ReadableStream|ArrayBuffer }} input
+ * @returns {Promise<{ ok: true, partNumber: number, etag: string } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ */
+export async function storePart(env, scope, input) {
+	const open = openUpload(env, scope, input.key, input.uploadId);
+	if (!open.ok) return open;
+	if (!Number.isInteger(input.part) || input.part < 1 || input.part > MAX_UPLOAD_PARTS) return { ok: false, code: 'BAD_UPLOAD', key: open.key };
+	try {
+		return { ok: true, ...(await open.upload.uploadPart(input.part, input.body)) };
+	} catch (error) {
+		return badUpload(error, open.key);
+	}
+}
+
+/**
+ * Joins the parts. The key is checked again: something may have been written there since the start.
+ * @param {Object} env
+ * @param {import('./scopes.js').Scope} scope
+ * @param {{ key: string, uploadId: string, parts: R2UploadedPart[], contentType?: string, cacheControl?: string, overwrite?: boolean, origin?: string }} input
+ * @returns {Promise<{ ok: true, key: string, url: string, cacheControl: string, size: number, purged: boolean } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ */
+export async function finishUpload(env, scope, input) {
+	const open = openUpload(env, scope, input.key, input.uploadId);
+	if (!open.ok) return open;
+	if (!Array.isArray(input.parts) || !input.parts.length) return { ok: false, code: 'BAD_UPLOAD', key: open.key };
+	const plan = await planWrite(env, scope, input);
+	if (!plan.ok) return plan;
+
+	const { key, createOnly, existing } = plan;
+	const previous = existing ? await snapshotVersion(env, key, scope.app, 'replaced', { existing }) : null;
+	let written;
+	try {
+		written = await open.upload.complete(input.parts);
+	} catch (error) {
+		return badUpload(error, key);
+	}
+	const cacheControl = written.httpMetadata?.cacheControl || plan.httpMetadata.cacheControl;
+	const purged = await afterWrite(env, scope, key, cacheControl, createOnly, previous, written.size);
+	return { ok: true, key, url: `${publicOrigin(env, input.origin)}/${key}`, cacheControl, size: written.size, purged };
+}
+
+/**
+ * Drops the parts sent so far. R2 does the same by itself for an upload nobody finishes within a week.
+ * @param {Object} env
+ * @param {import('./scopes.js').Scope} scope
+ * @param {string} key
+ * @param {string} uploadId
+ * @returns {Promise<{ ok: true, key: string } | { ok: false, code: ObjectErrorCode, key?: string }>}
+ */
+export async function cancelUpload(env, scope, key, uploadId) {
+	const open = openUpload(env, scope, key, uploadId);
+	if (!open.ok) return open;
+	try {
+		await open.upload.abort();
+	} catch (error) {
+		return badUpload(error, open.key);
+	}
+	return { ok: true, key: open.key };
+}
+
+/**
+ * R2 reports the caller's mistakes as errors with a code in the text. The rest is trouble of our own.
+ * @param {unknown} error
+ * @param {string} key
+ * @returns {{ ok: false, code: 'BAD_UPLOAD', key: string }}
+ */
+function badUpload(error, key) {
+	const message = error instanceof Error ? error.message : String(error);
+	if (!/\((10011|10024|10025|10048)\)/.test(message)) throw error;
+	return { ok: false, code: 'BAD_UPLOAD', key };
 }
 
 /**
